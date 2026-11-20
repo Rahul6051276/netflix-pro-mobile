@@ -29,7 +29,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -37,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.components.NetflixBottomNavBar
+import com.example.ui.components.NetflixIntroScreen
 import com.example.ui.screens.CategoryGridScreen
 import com.example.ui.screens.DetailSheetScreen
 import com.example.ui.screens.HomeScreen
@@ -87,6 +91,7 @@ private fun NetflixProMobileApp(
     val globalSnackbar by viewModel.globalSnackbar.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
+    var showLaunchIntro by rememberSaveable { mutableStateOf(true) }
     val watchlistIds = remember(watchlist) { watchlist.map { it.id }.toSet() }
     val suggestedSearchItems = remember(homeState.rows) {
         homeState.rows.flatMap { it.items }.distinctBy { it.id }
@@ -257,6 +262,13 @@ private fun NetflixProMobileApp(
                 onClose = viewModel::closePlayer,
                 onSaveProgress = { pos, dur -> viewModel.saveProgress(activeSession, pos, dur) },
                 onNextEpisode = { viewModel.playNextEpisode(activeSession) }
+            )
+        }
+
+        // Netflix-style cinematic launch intro (plays once on app open while Home preloads)
+        if (showLaunchIntro) {
+            NetflixIntroScreen(
+                onFinished = { showLaunchIntro = false }
             )
         }
     }
