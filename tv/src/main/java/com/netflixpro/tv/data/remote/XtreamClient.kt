@@ -876,7 +876,8 @@ class XtreamClient(
         return map
     }
 
-    private fun parseCategoryMapJson(raw: String): Map<String, String> = runCatching {
+    private fun parseCategoryMapJson(raw: String): Map<String, String> {
+    return runCatching> {
         val cleaned = raw.trim().removePrefix("\uFEFF")
         buildMap {
             when {
