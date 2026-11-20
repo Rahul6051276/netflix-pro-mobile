@@ -71,9 +71,9 @@ class XtreamClient(
         if (liveCategories.isEmpty()) return@withContext emptyList()
 
         val orderedCats = liveCategories.entries
-            .filter { (_, name) -> !nonTargetForeignCategoryRegex.containsMatchIn(name) }
-            .sortedByDescending { (_, name) ->
-                val l = name.lowercase()
+            .filter { entry -> !nonTargetForeignCategoryRegex.containsMatchIn(entry.value) }
+            .sortedByDescending { entry ->
+                val l = entry.value.lowercase()
                 var w = 0
                 if (l.contains("india") || l.contains("hindi") || l.contains("bolly")) w += 15
                 if (l.contains("cricket") || l.contains("sports") || l.contains("sport")) w += 12
@@ -327,20 +327,20 @@ class XtreamClient(
 
         if (categories.size >= 8) {
             val prioritized = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false, targetYear = year)
-                .filter { (_, catName) -> !nonTargetForeignCategoryRegex.containsMatchIn(catName) }
+                .filter { entry -> !nonTargetForeignCategoryRegex.containsMatchIn(entry.value) }
                 .take(18)
 
             val deadlineMs = System.currentTimeMillis() + 12_000L
             for (batch in prioritized.chunked(3)) {
                 if (System.currentTimeMillis() > deadlineMs && rawCandidates.isNotEmpty()) break
                 coroutineScope {
-                    batch.map { (catId, catName) ->
+                    batch.map { entry ->
                         async(Dispatchers.IO) {
                             streamPlayerApiArray(
                                 account = normalizedAccount,
                                 action = "get_vod_streams",
-                                extraParams = mapOf("category_id" to catId)
-                            ) { fields -> processVodFields(fields, catName) }
+                                extraParams = mapOf("category_id" to entry.key)
+                            ) { fields -> processVodFields(fields, entry.value) }
                         }
                     }.awaitAll()
                 }
@@ -361,10 +361,10 @@ class XtreamClient(
                 for (batch in remaining.chunked(3)) {
                     if (System.currentTimeMillis() > deadlineMs && rawCandidates.isNotEmpty()) break
                     coroutineScope {
-                        batch.map { (catId, catName) ->
+                        batch.map { entry ->
                             async(Dispatchers.IO) {
-                                streamPlayerApiArray(normalizedAccount, "get_vod_streams", mapOf("category_id" to catId)) { fields ->
-                                    processVodFields(fields, catName)
+                                streamPlayerApiArray(normalizedAccount, "get_vod_streams", mapOf("category_id" to entry.key)) { fields ->
+                                    processVodFields(fields, entry.value)
                                 }
                             }
                         }.awaitAll()
@@ -524,17 +524,17 @@ class XtreamClient(
 
         if (categories.size >= 8) {
             val prioritized = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = true)
-                .filter { (_, catName) -> !nonTargetForeignCategoryRegex.containsMatchIn(catName) }
+                .filter { entry -> !nonTargetForeignCategoryRegex.containsMatchIn(entry.value) }
                 .take(18)
 
             val deadlineMs = System.currentTimeMillis() + 12_000L
             for (batch in prioritized.chunked(3)) {
                 if (System.currentTimeMillis() > deadlineMs && matched.isNotEmpty()) break
                 coroutineScope {
-                    batch.map { (catId, catName) ->
+                    batch.map { entry ->
                         async(Dispatchers.IO) {
-                            streamPlayerApiArray(normalizedAccount, "get_series", mapOf("category_id" to catId)) { fields ->
-                                processSeriesFields(fields, catName)
+                            streamPlayerApiArray(normalizedAccount, "get_series", mapOf("category_id" to entry.key)) { fields ->
+                                processSeriesFields(fields, entry.value)
                             }
                         }
                     }.awaitAll()
@@ -556,10 +556,10 @@ class XtreamClient(
                 for (batch in remaining.chunked(3)) {
                     if (System.currentTimeMillis() > deadlineMs && matched.isNotEmpty()) break
                     coroutineScope {
-                        batch.map { (catId, catName) ->
+                        batch.map { entry ->
                             async(Dispatchers.IO) {
-                                streamPlayerApiArray(normalizedAccount, "get_series", mapOf("category_id" to catId)) { fields ->
-                                    processSeriesFields(fields, catName)
+                                streamPlayerApiArray(normalizedAccount, "get_series", mapOf("category_id" to entry.key)) { fields ->
+                                    processSeriesFields(fields, entry.value)
                                 }
                             }
                         }.awaitAll()
@@ -793,7 +793,8 @@ class XtreamClient(
     ): List> {
         val lang = originalLanguage.trim().lowercase()
         val year4 = targetYear.trim().take(4)
-        return categories.entries.sortedByDescending { (_, catName) ->
+        return categories.entries.sortedByDescending { entry ->
+            val catName = entry.value
             val l = catName.lowercase()
             var weight = 0
             if (nonTargetForeignCategoryRegex.containsMatchIn(catName)) weight -= 20
