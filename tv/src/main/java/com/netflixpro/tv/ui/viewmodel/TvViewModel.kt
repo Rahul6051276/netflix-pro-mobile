@@ -455,57 +455,96 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
         item: MediaItem,
         episode: EpisodeInfo? = null,
         seasonEpisodes: List<EpisodeInfo> = _uiState.value.seasonEpisodes,
-        imdbIdOverride: String? = _uiState.value.selectedDetails?.imdbId
+        imdbIdOverride: String? = _uiState.value.selectedDetails?.takeIf { it.item.id == item.id }?.imdbId ?: item.imdbId
     ) {
         resolveJob?.cancel()
-        viewModelScope.launch(Dispatchers.IO) {
-            val savedPos = if (episode == null) repository.getSavedPositionMs(item.id) else 0L
-            val initialSession = PlaybackSession(
-                mediaItem = item,
-                seasonNumber = episode?.seasonNumber,
-                episodeNumber = episode?.episodeNumber,
-                episodeTitle = episode?.title,
-                seasonEpisodes = seasonEpisodes,
-                startPositionMs = savedPos,
-                isResolvingMore = true,
-                resolutionStatus = "Scanning Xtream, Stalker & Stremio sources…",
-                isLiveStream = false
-            )
-            _uiState.update { it.copy(playbackSession = initialSession) }
+        val sessionId = java.util.UUID.randomUUID().toString()
+        val initialSession = PlaybackSession(
+            sessionId = sessionId,
+            mediaItem = item,
+            streams = emptyList(),
+            activeStreamIndex = 0,
+            seasonNumber = episode?.seasonNumber,
+            episodeNumber = episode?.episodeNumber,
+            episodeTitle = episode?.title,
+            seasonEpisodes = seasonEpisodes,
+            startPositionMs = 0L,
+            isResolvingMore = true,
+            resolutionStatus = "Scanning Xtream, Stalker & Stremio sources…",
+            isLiveStream = false
+        )
+        _uiState.update { it.copy(playbackSession = initialSession) }
 
-            resolveJob = launch(Dispatchers.IO) {
-                val activeSessionId = initialSession.sessionId
-                val preferHindi = _uiState.value.preferences.preferHindiAudio
-                repository.resolveStreamsProgressively(item, imdbIdOverride, episode).collect { event ->
-                    _uiState.update { state ->
-                        val current = state.playbackSession
-                        if (current == null || current.sessionId != activeSessionId) return@update state
-                        val currentActiveUrl = current.streams.getOrNull(current.activeStreamIndex)?.url
-                        val merged = StreamResolver.sortStreams(
-                            (current.streams + event.newStreams).distinctBy { it.url },
-                            preferHindi
-                        )
-                        val newIndex = if (currentActiveUrl != null) {
-                            merged.indexOfFirst { it.url == currentActiveUrl }.takeIf { it >= 0 } ?: 0
-                        } else 0
-                        val errorMsg = if (event.isFinished && merged.isEmpty()) {
-                            "No playable stream matched '${item.title}'. Check active Xtream/Stalker/Stremio sources in Settings."
-                        } else null
-                        state.copy(
-                            playbackSession = current.copy(
-                                streams = merged,
-                                activeStreamIndex = newIndex,
-                                isResolvingMore = !event.isFinished,
-                                resolutionStatus = event.statusMessage,
-                                completedSources = event.completedSources,
-                                totalSources = event.totalSources,
-                                resolutionError = errorMsg
-                            )
-                        )
+        resolveJob = viewModelScope.launch(Dispatchers.IO) {
+            val savedPos = if (episode == null) repository.getSavedPositionMs(item.id) else 0L
+            if (savedPos > 0L) {
+                _uiState.update { state ->
+                    val cur = state.playbackSession
+                    if (cur != null && cur.sessionId == sessionId) {
+                        state.copy(playbackSession = cur.copy(startPositionMs = savedPos))
+                    } else state
+                }
+            }
+
+            val preferHindi = _uiState.value.preferences.preferHindiAudio
+            repository.resolveStreamsProgressively(item, imdbIdOverride, episode).collect { event ->
+                _uiState.update { state ->
+                    val current = state.playbackSession
+                    if (current == null || current.sessionId != sessionId) return@update state
+
+                    val merged = if (event.newStreams.isNotEmpty()) {
+                        val byUrl = LinkedHashMap<String, com.netflixpro.tv.data.model.ResolvedStream>()
+                        current.streams.forEach { byUrl[it.url] = it }
+                        event.newStreams.forEach { incoming ->
+                            val existing = byUrl[incoming.url]
+                            if (existing == null || incoming.priorityScore > existing.priorityScore || incoming.isVerifiedReachable) {
+                                byUrl[incoming.url] = incoming
+                            }
+                        }
+                        StreamResolver.sortStreams(byUrl.values.toList(), preferHindi)
+                    } else {
+                        current.streams
                     }
+
+                    val errorMsg = if (event.isFinished && merged.isEmpty()) {
+                        "No playable stream matched '${item.title}'. Check active Xtream/Stalker/Stremio sources in Settings."
+                    } else null
+
+                    state.copy(
+                        playbackSession = current.copy(
+                            streams = merged,
+                            activeStreamIndex = 0,
+                            isResolvingMore = !event.isFinished,
+                            resolutionStatus = event.statusMessage.ifBlank { current.resolutionStatus },
+                            completedSources = event.completedSources,
+                            totalSources = event.totalSources,
+                            resolutionError = errorMsg
+                        )
+                    )
                 }
             }
         }
+    }
+
+    fun retryCurrentPlayback() {
+        val current = _uiState.value.playbackSession ?: return
+        if (current.isLiveStream) return
+        val ep = if (current.seasonNumber != null && current.episodeNumber != null) {
+            current.seasonEpisodes.firstOrNull {
+                it.seasonNumber == current.seasonNumber && it.episodeNumber == current.episodeNumber
+            } ?: EpisodeInfo(
+                id = "${current.mediaItem.id}_s${current.seasonNumber}_e${current.episodeNumber}",
+                seasonNumber = current.seasonNumber,
+                episodeNumber = current.episodeNumber,
+                title = current.episodeTitle ?: "Episode ${current.episodeNumber}"
+            )
+        } else null
+        startPlayback(
+            item = current.mediaItem,
+            episode = ep,
+            seasonEpisodes = current.seasonEpisodes,
+            imdbIdOverride = current.mediaItem.imdbId
+        )
     }
 
     fun switchActiveStream(index: Int) {

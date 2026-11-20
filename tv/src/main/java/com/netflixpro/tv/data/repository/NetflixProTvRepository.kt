@@ -69,11 +69,16 @@ class NetflixProTvRepository(
             return GistProviderBundle(gistUrl = prefs.gistUrl, error = "Gist source disabled")
         }
         val existing = cachedGistBundle
-        if (!forceRefresh && existing != null && existing.gistUrl == prefs.gistUrl && existing.error == null) {
+        if (!forceRefresh &&
+            existing != null &&
+            existing.gistUrl == prefs.gistUrl &&
+            existing.error == null &&
+            existing.totalCount > 0
+        ) {
             return existing
         }
         val fetched = gistClient.fetchBundle(prefs.gistUrl)
-        if (fetched.error == null || existing == null) {
+        if ((fetched.error == null && fetched.totalCount > 0) || existing == null) {
             cachedGistBundle = fetched
         }
         return fetched

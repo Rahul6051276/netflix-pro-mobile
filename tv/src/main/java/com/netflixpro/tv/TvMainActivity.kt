@@ -1,6 +1,9 @@
 package com.netflixpro.tv
 
+import android.content.pm.ActivityInfo
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -63,6 +66,15 @@ class TvMainActivity : ComponentActivity() {
     }
 
     private fun configureFullscreenTvMode() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val targetColorMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && display?.isHdr == true) {
+                ActivityInfo.COLOR_MODE_HDR
+            } else {
+                ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
+            }
+            window.colorMode = targetColorMode
+        }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())
@@ -241,6 +253,7 @@ private fun NetflixProTvAppRoot(
                 onSelectStream = { viewModel.switchActiveStream(it) },
                 onPlayNextEpisode = { viewModel.playNextEpisode() },
                 onSaveProgress = { pos, dur -> viewModel.savePlaybackProgress(pos, dur) },
+                onRetry = { viewModel.retryCurrentPlayback() },
                 onClose = { viewModel.closePlayer() }
             )
         }

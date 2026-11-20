@@ -1,5 +1,6 @@
 package com.netflixpro.tv.ui.screens
 
+import android.graphics.Color as AndroidColor
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.view.ViewGroup
@@ -32,13 +33,16 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Hd
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Tune
@@ -56,6 +60,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,20 +81,29 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
+import androidx.media3.common.ColorInfo
 import androidx.media3.common.MediaItem as Media3Item
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.netflixpro.tv.data.model.PlaybackSession
 import com.netflixpro.tv.data.model.ResolvedStream
+import com.netflixpro.tv.data.model.SourceEngine
 import com.netflixpro.tv.data.remote.NetworkClients
 import com.netflixpro.tv.ui.components.TvActionButton
 import com.netflixpro.tv.ui.components.TvFilterChip
@@ -100,8 +114,26 @@ import java.util.Locale
 
 private enum class TvDrawerTab(val label: String) {
     SOURCES("Sources"),
+    PICTURE("Picture & Size"),
     AUDIO("Audio"),
     SUBTITLES("Subtitles")
+}
+
+private enum class TvAspectMode(
+    val shortLabel: String,
+    val fullLabel: String,
+    val resizeMode: Int
+) {
+    FIT("Fit", "Fit (Original Aspect)", AspectRatioFrameLayout.RESIZE_MODE_FIT),
+    CROP("Crop / Zoom", "Crop / Zoom (Full Screen)", AspectRatioFrameLayout.RESIZE_MODE_ZOOM),
+    STRETCH("Stretch", "Stretch (Fill Screen)", AspectRatioFrameLayout.RESIZE_MODE_FILL),
+    FIT_WIDTH("Fit Width", "Fit Width", AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH),
+    FIT_HEIGHT("Fit Height", "Fit Height", AspectRatioFrameLayout.RESIZE_MODE_FIXED_HEIGHT);
+
+    fun next(): TvAspectMode {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
 }
 
 private data class TvMediaTrackOption(
@@ -113,6 +145,46 @@ private data class TvMediaTrackOption(
     val isSelected: Boolean
 )
 
+/**
+ * Hardware-First MediaCodecSelector: strictly prioritizes native TV hardware decoders
+ * (Amlogic, Qualcomm, MediaTek, Realtek, Exynos, Broadcom, Dolby, etc.) ahead of software
+ * decoders (`c2.android.*`, `OMX.google.*`) for crisp 4K/1080p HDR10/HLG/BT.2020 picture quality.
+ */
+@OptIn(UnstableApi::class)
+private object HardwareFirstMediaCodecSelector : MediaCodecSelector {
+    override fun getDecoderInfos(
+        mimeType: String,
+        requiresSecureDecoder: Boolean,
+        requiresTunnelingDecoder: Boolean
+    ): List<MediaCodecInfo> {
+        val defaultList = MediaCodecSelector.DEFAULT.getDecoderInfos(
+            mimeType,
+            requiresSecureDecoder,
+            requiresTunnelingDecoder
+        )
+        if (!MimeTypes.isVideo(mimeType) || defaultList.size <= 1) return defaultList
+
+        val (hwDecoders, swDecoders) = defaultList.partition { info ->
+            isHardwareVideoCodec(info)
+        }
+        return hwDecoders + swDecoders
+    }
+
+    private fun isHardwareVideoCodec(info: MediaCodecInfo): Boolean {
+        if (info.hardwareAccelerated) return true
+        val lower = info.name.lowercase(Locale.US)
+        if (lower.startsWith("omx.google.") ||
+            lower.startsWith("c2.android.") ||
+            lower.contains(".sw.") ||
+            lower.contains("software") ||
+            lower.contains("ffmpeg")
+        ) {
+            return false
+        }
+        return info.vendor
+    }
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 fun TvVideoPlayerScreen(
@@ -120,17 +192,43 @@ fun TvVideoPlayerScreen(
     onSelectStream: (Int) -> Unit,
     onPlayNextEpisode: () -> Unit,
     onSaveProgress: (positionMs: Long, durationMs: Long) -> Unit,
+    onRetry: () -> Unit = {},
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
     val playerRootFocusRequester = remember { FocusRequester() }
     val drawerTabFocusRequester = remember { FocusRequester() }
+    val latestSession by rememberUpdatedState(session)
 
     var showDrawer by remember { mutableStateOf(false) }
     var activeDrawerTab by remember { mutableStateOf(TvDrawerTab.SOURCES) }
     var showHud by remember { mutableStateOf(true) }
     var hudTrigger by remember { mutableIntStateOf(0) }
     var seekIndicatorText by remember { mutableStateOf<String?>(null) }
+    var aspectIndicatorText by remember { mutableStateOf<String?>(null) }
+    var statusBannerText by remember { mutableStateOf<String?>(null) }
+
+    // Video size / crop mode (cycled directly via TV Remote UP button or Picture & Size drawer)
+    var aspectMode by remember { mutableStateOf(TvAspectMode.FIT) }
+    var hwTunnelingEnabled by remember { mutableStateOf(false) }
+
+    // Live Hardware & Picture Quality Diagnostics (Netflix-grade HUD badges)
+    var decoderBadge by remember { mutableStateOf("HW") }
+    var decoderNameText by remember { mutableStateOf("Hardware MediaCodec") }
+    var resolutionBadge by remember { mutableStateOf("") }
+    var colorSpaceBadge by remember { mutableStateOf("") }
+
+    var activeStreamUrl by remember(session.sessionId) {
+        mutableStateOf(session.streams.getOrNull(session.activeStreamIndex)?.url)
+    }
+    var userManuallyPickedStream by remember(session.sessionId) { mutableStateOf(false) }
+    var failedUrls by remember(session.sessionId) { mutableStateOf<Set<String>>(emptySet()) }
+    var hasRenderedFirstFrame by remember(session.sessionId) { mutableStateOf(false) }
+    var announcedXtreamReady by remember(session.sessionId) { mutableStateOf(false) }
+
+    val activeStream: ResolvedStream? = remember(session.streams, activeStreamUrl) {
+        session.streams.firstOrNull { it.url == activeStreamUrl }
+    }
 
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
@@ -143,22 +241,48 @@ fun TvVideoPlayerScreen(
     var subtitleTracks by remember { mutableStateOf<List<TvMediaTrackOption>>(emptyList()) }
     var currentTracksObj by remember { mutableStateOf<Tracks>(Tracks.EMPTY) }
 
-    val activeStream = session.streams.getOrNull(session.activeStreamIndex)
-    val triedUrls = remember(session.sessionId) { mutableSetOf<String>() }
     val playerHttpClient = remember(session.sessionId) { NetworkClients.createPlayerHttpClient() }
+    val okHttpFactory = remember(playerHttpClient) { OkHttpDataSource.Factory(playerHttpClient) }
 
-    // Low-RAM Media3 ExoPlayer (16 MB target buffer)
+    // Hardware-first TrackSelector configured for maximum Netflix-like 4K/1080p HDR bitrate & sharpness
+    val trackSelector = remember(session.sessionId) {
+        DefaultTrackSelector(context).apply {
+            parameters = buildUponParameters()
+                .setForceHighestSupportedBitrate(true)
+                .setPreferredVideoMimeTypes(
+                    MimeTypes.VIDEO_DOLBY_VISION,
+                    MimeTypes.VIDEO_H265,
+                    MimeTypes.VIDEO_AV1,
+                    MimeTypes.VIDEO_H264
+                )
+                .setExceedVideoConstraintsIfNecessary(true)
+                .setExceedRendererCapabilitiesIfNecessary(false)
+                .setTunnelingEnabled(false)
+                .build()
+        }
+    }
+
+    // Hardware-First Media3 ExoPlayer with native SurfaceView HDR/Wide-Color passthrough & 24MB smooth buffer
     val exoPlayer = remember(session.sessionId) {
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+            .setMediaCodecSelector(HardwareFirstMediaCodecSelector)
+            .setEnableDecoderFallback(true)
+
         val loadControl = DefaultLoadControl.Builder()
-            .setTargetBufferBytes(16 * 1024 * 1024)
-            .setBufferDurationsMs(10_000, 22_000, 1_500, 3_000)
+            .setTargetBufferBytes(20 * 1024 * 1024)
+            .setBufferDurationsMs(12_000, 28_000, 2_000, 4_000)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
-        ExoPlayer.Builder(context)
+        ExoPlayer.Builder(context, renderersFactory)
+            .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(okHttpFactory))
             .build()
             .apply {
+                videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+                videoChangeFrameRateStrategy = C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
                 playWhenReady = true
             }
     }
@@ -179,6 +303,22 @@ fun TvVideoPlayerScreen(
         }
     }
 
+    fun applyHwTunneling(enabled: Boolean) {
+        hwTunnelingEnabled = enabled
+        trackSelector.parameters = trackSelector.buildUponParameters()
+            .setTunnelingEnabled(enabled)
+            .build()
+        statusBannerText = if (enabled) "HW Video Tunneling Enabled" else "Standard HW MediaCodec Active"
+    }
+
+    fun cycleAspectCropMode() {
+        val next = aspectMode.next()
+        aspectMode = next
+        aspectIndicatorText = next.fullLabel
+        showHud = true
+        hudTrigger++
+    }
+
     fun exitPlayerCleanly() {
         onSaveProgress(exoPlayer.currentPosition, exoPlayer.duration.coerceAtLeast(0L))
         onClose()
@@ -189,6 +329,41 @@ fun TvVideoPlayerScreen(
             showDrawer = false
         } else {
             exitPlayerCleanly()
+        }
+    }
+
+    // Auto-select highest-priority non-failed stream as progressive sources arrive
+    LaunchedEffect(session.sessionId, session.streams, failedUrls) {
+        val currentUrl = activeStreamUrl
+        val currentObj = session.streams.firstOrNull { it.url == currentUrl }
+        val topWorking = session.streams.firstOrNull { it.url !in failedUrls }
+
+        if (currentUrl == null || currentUrl in failedUrls) {
+            if (topWorking != null) {
+                playbackError = null
+                activeStreamUrl = topWorking.url
+            }
+        } else if (
+            !userManuallyPickedStream &&
+            topWorking != null &&
+            topWorking.url != currentUrl &&
+            (topWorking.engine == SourceEngine.XTREAM || topWorking.engine == SourceEngine.STALKER) &&
+            currentObj?.engine == SourceEngine.STREMIO &&
+            (!hasRenderedFirstFrame || isBuffering)
+        ) {
+            playbackError = null
+            activeStreamUrl = topWorking.url
+            statusBannerText = "Switched to ${topWorking.engine.badge} (${topWorking.languageLabel}): ${topWorking.sourceName}"
+        }
+
+        val xtreamCount = session.streams.count { it.engine == SourceEngine.XTREAM }
+        if (xtreamCount > 0 && !announcedXtreamReady) {
+            announcedXtreamReady = true
+            if (activeStreamUrl != topWorking?.url && currentObj?.engine != SourceEngine.XTREAM) {
+                statusBannerText = "$xtreamCount Xtream IPTV source(s) ready • Press ▼ DOWN to switch"
+                showHud = true
+                hudTrigger++
+            }
         }
     }
 
@@ -219,6 +394,22 @@ fun TvVideoPlayerScreen(
         }
     }
 
+    // Clear aspect/crop pill after 1.8s
+    LaunchedEffect(aspectIndicatorText) {
+        if (aspectIndicatorText != null) {
+            delay(1800)
+            aspectIndicatorText = null
+        }
+    }
+
+    // Clear status toast banner after 3.8s
+    LaunchedEffect(statusBannerText) {
+        if (statusBannerText != null) {
+            delay(3800)
+            statusBannerText = null
+        }
+    }
+
     // Poll playback position
     LaunchedEffect(exoPlayer) {
         while (true) {
@@ -229,84 +420,142 @@ fun TvVideoPlayerScreen(
         }
     }
 
-    // Attach Media3 Listener & release on dispose
-    DisposableEffect(exoPlayer, session.streams, session.activeStreamIndex) {
+    // Attach Media3 Player + Analytics Listeners (captures real HW/SW decoder, 4K/FHD & HDR10/HLG color space)
+    DisposableEffect(exoPlayer, session.sessionId) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playbackError = null
+                    durationMs = exoPlayer.duration.coerceAtLeast(0L)
                     applyAudioBoost(audioBoostGainMb)
                 }
+            }
+
+            override fun onRenderedFirstFrame() {
+                hasRenderedFirstFrame = true
+                playbackError = null
             }
 
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
             }
 
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                val badge = formatVideoResolutionBadge(videoSize.width, videoSize.height)
+                if (badge.isNotBlank()) resolutionBadge = badge
+            }
+
             override fun onTracksChanged(tracks: Tracks) {
                 currentTracksObj = tracks
                 audioTracks = extractTracks(tracks, C.TRACK_TYPE_AUDIO)
                 subtitleTracks = extractTracks(tracks, C.TRACK_TYPE_TEXT)
+                colorSpaceBadge = extractVideoColorBadge(tracks)
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                val failedUrl = activeStream?.url
-                if (failedUrl != null) triedUrls.add(failedUrl)
-                val nextIndex = session.streams.indices.firstOrNull { idx ->
-                    idx != session.activeStreamIndex && session.streams[idx].url !in triedUrls
-                }
-                if (nextIndex != null) {
-                    playbackError = "Source failed, switching to backup server…"
-                    onSelectStream(nextIndex)
+                val failedUrl = activeStreamUrl
+                val updatedFailed = if (failedUrl != null) failedUrls + failedUrl else failedUrls
+                failedUrls = updatedFailed
+
+                val liveStreams = latestSession.streams
+                val nextBackup = liveStreams.firstOrNull { it.url !in updatedFailed }
+                if (nextBackup != null) {
+                    statusBannerText = "Switching to ${nextBackup.engine.badge}: ${nextBackup.sourceName}"
+                    playbackError = null
+                    activeStreamUrl = nextBackup.url
+                } else if (latestSession.isResolvingMore) {
+                    activeStreamUrl = null
+                    isBuffering = true
+                    playbackError = null
+                    statusBannerText = "Waiting for Xtream / next working server…"
                 } else {
-                    playbackError = error.localizedMessage ?: "Stream playback failed. Press Down to pick another source."
                     isBuffering = false
+                    playbackError = "Playback error (${error.errorCodeName}). Press DOWN to choose another source."
                 }
             }
         }
+
+        val analyticsListener = object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long
+            ) {
+                decoderNameText = decoderName
+                val lower = decoderName.lowercase(Locale.US)
+                val isSoftware = lower.startsWith("omx.google.") ||
+                    lower.startsWith("c2.android.") ||
+                    lower.contains(".sw.") ||
+                    lower.contains("software") ||
+                    lower.contains("ffmpeg")
+                decoderBadge = if (isSoftware) "SW" else "HW"
+            }
+        }
+
         exoPlayer.addListener(listener)
+        exoPlayer.addAnalyticsListener(analyticsListener)
         onDispose {
             exoPlayer.removeListener(listener)
+            exoPlayer.removeAnalyticsListener(analyticsListener)
         }
     }
 
-    // Load active stream into ExoPlayer when activeStream changes
-    LaunchedEffect(activeStream?.url) {
-        val stream = activeStream ?: return@LaunchedEffect
+    // Load active stream ONLY when activeStreamUrl changes
+    LaunchedEffect(activeStreamUrl, session.sessionId) {
+        val targetUrl = activeStreamUrl ?: return@LaunchedEffect
+        val stream = latestSession.streams.firstOrNull { it.url == targetUrl } ?: return@LaunchedEffect
+        val resumePos = if (!latestSession.isLiveStream) {
+            if (exoPlayer.currentPosition > 5_000L) exoPlayer.currentPosition else latestSession.startPositionMs
+        } else 0L
+
         playbackError = null
         isBuffering = true
-        val httpFactory = OkHttpDataSource.Factory(playerHttpClient).apply {
-            val ua = stream.headers["User-Agent"]
-                ?: stream.headers["user-agent"]
-                ?: "NetflixProTvPlayer/1.0 (Linux; Android TV)"
-            setUserAgent(ua)
-            if (stream.headers.isNotEmpty()) {
-                setDefaultRequestProperties(stream.headers)
-            }
-        }
-        val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory)
-        val mediaItem = Media3Item.fromUri(Uri.parse(stream.url))
-        val mediaSource = mediaSourceFactory.createMediaSource(mediaItem)
+        hasRenderedFirstFrame = false
 
-        exoPlayer.setMediaSource(mediaSource)
-        exoPlayer.prepare()
-        if (!session.isLiveStream && session.startPositionMs > 5_000L && currentPosMs <= session.startPositionMs) {
-            exoPlayer.seekTo(session.startPositionMs)
+        val mergedHeaders = buildMap {
+            put("User-Agent", "Mozilla/5.0 (Linux; Android 14; TV) NetflixProTvPlayer/1.0")
+            putAll(stream.headers)
         }
+        okHttpFactory.setDefaultRequestProperties(mergedHeaders)
+
+        val itemBuilder = Media3Item.Builder().setUri(Uri.parse(stream.url))
+        val lowerUrl = stream.url.lowercase(Locale.US)
+        when {
+            lowerUrl.contains(".m3u8") -> itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            lowerUrl.contains(".mpd") -> itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+        }
+        if (stream.subtitleUrls.isNotEmpty()) {
+            val subConfigs = stream.subtitleUrls.mapIndexed { idx, subUrl ->
+                Media3Item.SubtitleConfiguration.Builder(Uri.parse(subUrl))
+                    .setMimeType(if (subUrl.endsWith(".vtt", true)) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP)
+                    .setLabel("External CC ${idx + 1}")
+                    .setLanguage("en")
+                    .build()
+            }
+            itemBuilder.setSubtitleConfigurations(subConfigs)
+        }
+
+        exoPlayer.setMediaItem(itemBuilder.build(), resumePos)
+        exoPlayer.prepare()
         exoPlayer.playWhenReady = true
     }
 
-    // Release player and audio enhancer immediately on exit
+    // Release player, audio enhancer, and OkHttp sockets immediately on exit
     DisposableEffect(Unit) {
         onDispose {
             runCatching {
                 onSaveProgress(exoPlayer.currentPosition, exoPlayer.duration.coerceAtLeast(0L))
             }
-            runCatching { loudnessEnhancer?.release() }
+            runCatching {
+                loudnessEnhancer?.enabled = false
+                loudnessEnhancer?.release()
+            }
             loudnessEnhancer = null
             runCatching {
                 exoPlayer.stop()
+                exoPlayer.clearMediaItems()
                 exoPlayer.release()
             }
             runCatching {
@@ -324,7 +573,6 @@ fun TvVideoPlayerScreen(
             .focusable()
             .onPreviewKeyEvent { keyEvent ->
                 if (showDrawer) {
-                    // Let drawer handle Up/Down/Left/Right/Select naturally; Back handled by BackHandler
                     return@onPreviewKeyEvent false
                 }
                 if (keyEvent.type == KeyEventType.KeyDown) {
@@ -362,14 +610,15 @@ fun TvVideoPlayerScreen(
                             hudTrigger++
                             true
                         }
+                        // TV Remote UP button -> Instantly cycle Screen Size / Aspect Crop (Fit -> Crop/Zoom -> Stretch -> Fit Width -> Fit Height)
+                        Key.DirectionUp -> {
+                            cycleAspectCropMode()
+                            true
+                        }
+                        // TV Remote DOWN / MENU -> Open Sources, Picture & Size, Audio, Subtitles drawer
                         Key.DirectionDown, Key.Menu -> {
                             showDrawer = true
                             showHud = true
-                            true
-                        }
-                        Key.DirectionUp -> {
-                            showHud = !showHud
-                            hudTrigger++
                             true
                         }
                         else -> false
@@ -380,13 +629,15 @@ fun TvVideoPlayerScreen(
             }
             .testTag("tv_video_player_screen")
     ) {
-        // Video Surface
+        // Native Hardware SurfaceView Video Output (preserves true HDR10 / HLG / Dolby Vision / Wide Color Gamut)
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
                     player = exoPlayer
                     useController = false
-                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    resizeMode = aspectMode.resizeMode
+                    setShutterBackgroundColor(AndroidColor.BLACK)
+                    setKeepContentOnPlayerReset(false)
                     keepScreenOn = true
                     isFocusable = false
                     isFocusableInTouchMode = false
@@ -398,22 +649,89 @@ fun TvVideoPlayerScreen(
             },
             update = { view ->
                 if (view.player !== exoPlayer) view.player = exoPlayer
+                if (view.resizeMode != aspectMode.resizeMode) {
+                    view.resizeMode = aspectMode.resizeMode
+                }
             },
             modifier = Modifier.fillMaxSize()
         )
 
-        // Buffering / Resolving Center Overlay
-        if (isBuffering || activeStream == null) {
+        // Status toast banner (e.g. "Switched to XTREAM", "Xtream IPTV source ready")
+        AnimatedVisibility(
+            visible = statusBannerText != null && !showDrawer,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 86.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = Color(0xE0141418),
+                border = BorderStroke(1.5.dp, TvColors.MatchGreen)
+            ) {
+                Text(
+                    text = statusBannerText.orEmpty(),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                )
+            }
+        }
+
+        // Aspect / Crop Mode Pill shown when pressing Remote UP
+        AnimatedVisibility(
+            visible = aspectIndicatorText != null && !showDrawer,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(32.dp),
+                color = Color(0xE6141418),
+                border = BorderStroke(2.dp, Color.White)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 14.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AspectRatio,
+                        contentDescription = null,
+                        tint = TvColors.NetflixRed,
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = "SCREEN SIZE / CROP",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TvColors.TextSecondary
+                        )
+                        Text(
+                            text = aspectIndicatorText.orEmpty(),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+
+        // Buffering / Resolving / Error Center Overlay
+        val effectiveError = playbackError ?: session.resolutionError
+        if (isBuffering || activeStream == null || effectiveError != null) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .align(Alignment.Center)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0xCC0D0D10))
+                    .background(Color(0xD80D0D10))
                     .padding(horizontal = 28.dp, vertical = 22.dp)
             ) {
-                if (session.resolutionError == null && playbackError == null) {
+                if (effectiveError == null) {
                     CircularProgressIndicator(
                         color = TvColors.NetflixRed,
                         modifier = Modifier.size(42.dp)
@@ -421,24 +739,57 @@ fun TvVideoPlayerScreen(
                     Spacer(Modifier.height(14.dp))
                 }
                 Text(
-                    text = playbackError ?: session.resolutionError ?: session.resolutionStatus.ifBlank { "Buffering stream…" },
+                    text = effectiveError ?: session.resolutionStatus.ifBlank { "Buffering stream…" },
                     style = MaterialTheme.typography.titleMedium,
-                    color = if (playbackError != null || session.resolutionError != null) Color(0xFFFF7A7A) else Color.White
+                    color = if (effectiveError != null) Color(0xFFFF7A7A) else Color.White
                 )
                 if (session.streams.isNotEmpty()) {
                     Spacer(Modifier.height(6.dp))
+                    val xtreamCount = session.streams.count { it.engine == SourceEngine.XTREAM }
+                    val summary = if (xtreamCount > 0) {
+                        "${session.streams.size} source(s) ($xtreamCount Xtream) • Press ▼ DOWN for Sources"
+                    } else {
+                        "${session.streams.size} source(s) • Press ▼ DOWN for Sources / Picture / Audio / Subtitles"
+                    }
                     Text(
-                        text = "${session.streams.size} source(s) available • Press DOWN for Sources / Audio / Subtitles",
+                        text = summary,
                         style = MaterialTheme.typography.bodyMedium,
                         color = TvColors.TextSecondary
                     )
+                }
+                if (effectiveError != null) {
+                    Spacer(Modifier.height(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (session.streams.isNotEmpty()) {
+                            TvActionButton(
+                                text = "Open Sources (${session.streams.size})",
+                                icon = Icons.Rounded.Tune,
+                                isPrimary = true,
+                                onClick = { showDrawer = true }
+                            )
+                        }
+                        if (!session.isLiveStream) {
+                            TvActionButton(
+                                text = "Retry Scan",
+                                icon = Icons.Rounded.Refresh,
+                                isPrimary = session.streams.isEmpty(),
+                                onClick = onRetry
+                            )
+                        }
+                        TvActionButton(
+                            text = "Exit",
+                            icon = Icons.Rounded.Close,
+                            isPrimary = false,
+                            onClick = { exitPlayerCleanly() }
+                        )
+                    }
                 }
             }
         }
 
         // Seek -10s / +10s Visual Feedback Pill
         AnimatedVisibility(
-            visible = seekIndicatorText != null,
+            visible = seekIndicatorText != null && aspectIndicatorText == null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.Center)
@@ -476,7 +827,7 @@ fun TvVideoPlayerScreen(
             modifier = Modifier.fillMaxSize()
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                // Top Info Bar
+                // Top Info Bar with Live HW / Resolution / HDR Badges
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -498,12 +849,59 @@ fun TvVideoPlayerScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (activeStream != null) {
-                            Spacer(Modifier.height(4.dp))
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        Spacer(Modifier.height(5.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            // Hardware / Software Decoder Badge
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(if (decoderBadge == "HW") TvColors.MatchGreen else TvColors.GoldAccent)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
                             ) {
+                                Text(
+                                    text = "$decoderBadge DECODER",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.Black,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+
+                            if (resolutionBadge.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(Color.White.copy(alpha = 0.2f))
+                                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = resolutionBadge,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+
+                            if (colorSpaceBadge.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(TvColors.GoldAccent)
+                                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = colorSpaceBadge,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.Black,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+
+                            if (activeStream != null) {
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(4.dp))
@@ -531,7 +929,7 @@ fun TvVideoPlayerScreen(
                                     }
                                 }
                                 Text(
-                                    text = "${activeStream.sourceName} • ${activeStream.quality}",
+                                    text = activeStream.sourceName,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = TvColors.TextSecondary,
                                     maxLines = 1,
@@ -614,7 +1012,7 @@ fun TvVideoPlayerScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(18.dp)
+                            horizontalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             TvRemoteHint(
                                 icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
@@ -623,20 +1021,26 @@ fun TvVideoPlayerScreen(
                             if (!session.isLiveStream) {
                                 TvRemoteHint(
                                     icon = Icons.Rounded.Forward10,
-                                    text = "◀ / ▶ : ±10s Seek"
+                                    text = "◀/▶: ±10s"
                                 )
                             }
                             TvRemoteHint(
+                                icon = Icons.Rounded.AspectRatio,
+                                text = "▲ UP: Size (${aspectMode.shortLabel})"
+                            )
+                            TvRemoteHint(
                                 icon = Icons.Rounded.Tune,
-                                text = "▼ DOWN: Sources (${session.streams.size}) • Audio • Subtitles"
+                                text = "▼ DOWN: Sources (${session.streams.size}) • Picture • Audio • CC"
                             )
                         }
 
                         if (session.isResolvingMore) {
                             Text(
-                                text = "Finding more sources…",
+                                text = session.resolutionStatus.ifBlank { "Scanning Xtream…" },
                                 style = MaterialTheme.typography.labelMedium,
-                                color = TvColors.MatchGreen
+                                color = TvColors.MatchGreen,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -644,7 +1048,7 @@ fun TvVideoPlayerScreen(
             }
         }
 
-        // D-Pad Focused Sources / Audio / Subtitles Bottom Panel (Opened via DPAD_DOWN)
+        // D-Pad Focused Sources / Picture & Size / Audio / Subtitles Bottom Panel (Opened via DPAD_DOWN)
         AnimatedVisibility(
             visible = showDrawer,
             enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
@@ -659,7 +1063,7 @@ fun TvVideoPlayerScreen(
                 border = BorderStroke(1.5.dp, TvColors.SubtleBorder),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(350.dp)
+                    .height(366.dp)
                     .testTag("tv_player_drawer")
             ) {
                 Column(
@@ -672,10 +1076,11 @@ fun TvVideoPlayerScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             TvDrawerTab.entries.forEachIndexed { idx, tab ->
                                 val label = when (tab) {
                                     TvDrawerTab.SOURCES -> "Sources (${session.streams.size})"
+                                    TvDrawerTab.PICTURE -> "Picture & Size"
                                     TvDrawerTab.AUDIO -> "Audio (${audioTracks.size})"
                                     TvDrawerTab.SUBTITLES -> "Subtitles (${subtitleTracks.size})"
                                 }
@@ -689,7 +1094,7 @@ fun TvVideoPlayerScreen(
                             }
                             if (session.nextEpisode != null) {
                                 TvActionButton(
-                                    text = "Next Episode",
+                                    text = "Next Ep",
                                     icon = Icons.Rounded.SkipNext,
                                     isPrimary = false,
                                     onClick = {
@@ -737,12 +1142,107 @@ fun TvVideoPlayerScreen(
                                     itemsIndexed(session.streams, key = { i, s -> "${s.id}_$i" }) { index, stream ->
                                         TvStreamSourceRow(
                                             stream = stream,
-                                            isActive = index == session.activeStreamIndex,
+                                            isActive = stream.url == activeStreamUrl,
+                                            isFailed = stream.url in failedUrls,
                                             onClick = {
+                                                userManuallyPickedStream = true
+                                                failedUrls = failedUrls - stream.url
+                                                playbackError = null
+                                                activeStreamUrl = stream.url
                                                 onSelectStream(index)
                                                 showDrawer = false
                                             }
                                         )
+                                    }
+                                }
+                            }
+                        }
+
+                        TvDrawerTab.PICTURE -> {
+                            LazyColumn(
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                                contentPadding = PaddingValues(bottom = 12.dp),
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                item(key = "aspect_modes_row") {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.AspectRatio,
+                                                contentDescription = null,
+                                                tint = TvColors.NetflixRed,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                text = "Screen Size & Crop (Shortcut: Remote ▲ UP)",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                color = Color.White
+                                            )
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            TvAspectMode.entries.forEach { mode ->
+                                                TvFilterChip(
+                                                    label = mode.shortLabel,
+                                                    selected = aspectMode == mode,
+                                                    onClick = {
+                                                        aspectMode = mode
+                                                        aspectIndicatorText = mode.fullLabel
+                                                    },
+                                                    testTagName = "tv_aspect_${mode.name.lowercase()}"
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                item(key = "hw_status_card") {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = TvColors.Surface,
+                                        border = BorderStroke(1.dp, TvColors.SubtleBorder),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp, vertical = 14.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Hd,
+                                                    contentDescription = null,
+                                                    tint = if (decoderBadge == "HW") TvColors.MatchGreen else TvColors.GoldAccent,
+                                                    modifier = Modifier.size(28.dp)
+                                                )
+                                                Column {
+                                                    Text(
+                                                        text = "Hardware Picture Engine: $decoderBadge (${resolutionBadge.ifBlank { "Auto" }} ${colorSpaceBadge.ifBlank { "Wide Color" }})",
+                                                        style = MaterialTheme.typography.titleMedium,
+                                                        color = Color.White
+                                                    )
+                                                    Text(
+                                                        text = "Active Codec: $decoderNameText • Native SurfaceView HDR/BT.2020 Pipeline",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = TvColors.TextSecondary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                            TvFilterChip(
+                                                label = if (hwTunnelingEnabled) "HW Tunnel: ON" else "HW Tunnel: OFF",
+                                                selected = hwTunnelingEnabled,
+                                                onClick = { applyHwTunneling(!hwTunnelingEnabled) },
+                                                testTagName = "tv_hw_tunnel_toggle"
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -849,6 +1349,7 @@ fun TvVideoPlayerScreen(
 private fun TvStreamSourceRow(
     stream: ResolvedStream,
     isActive: Boolean,
+    isFailed: Boolean,
     onClick: () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -925,10 +1426,14 @@ private fun TvStreamSourceRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val meta = buildString {
+                        append("${stream.sourceName} • ${stream.quality} • ${stream.languageLabel}")
+                        if (isFailed) append(" • Failed (tap to retry)")
+                    }
                     Text(
-                        text = "${stream.sourceName} • ${stream.quality} • ${stream.languageLabel}",
+                        text = meta,
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (isFocused) Color(0xFF404040) else TvColors.TextSecondary,
+                        color = if (isFocused) Color(0xFF404040) else if (isFailed) Color(0xFFFF8A8A) else TvColors.TextSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -1031,6 +1536,39 @@ private fun TvRemoteHint(
             color = Color.White.copy(alpha = 0.9f)
         )
     }
+}
+
+private fun formatVideoResolutionBadge(width: Int, height: Int): String = when {
+    height >= 2100 || width >= 3800 -> "4K UHD"
+    height >= 1400 || width >= 2500 -> "2K QHD"
+    height >= 1000 || width >= 1900 -> "1080p FHD"
+    height >= 700 || width >= 1200 -> "720p HD"
+    height > 0 -> "${height}p"
+    else -> ""
+}
+
+@OptIn(UnstableApi::class)
+private fun extractVideoColorBadge(tracks: Tracks): String {
+    for (group in tracks.groups) {
+        if (group.type == C.TRACK_TYPE_VIDEO) {
+            for (i in 0 until group.length) {
+                if (group.isTrackSelected(i)) {
+                    val format = group.getTrackFormat(i)
+                    if (format.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION) return "DOLBY VISION"
+                    val colorInfo = format.colorInfo
+                    if (colorInfo != null && ColorInfo.isTransferHdr(colorInfo)) {
+                        return when (colorInfo.colorTransfer) {
+                            C.COLOR_TRANSFER_HLG -> "HLG HDR"
+                            C.COLOR_TRANSFER_ST2084 -> "HDR10"
+                            else -> "HDR"
+                        }
+                    }
+                    if (colorInfo?.colorSpace == C.COLOR_SPACE_BT2020) return "BT.2020"
+                }
+            }
+        }
+    }
+    return ""
 }
 
 private fun extractTracks(tracks: Tracks, trackType: Int): List<TvMediaTrackOption> {

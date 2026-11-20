@@ -45,7 +45,8 @@ class XtreamClient(
             "french|francais|filme|films|german|deutsch|italian|italiano|spanish|espanol|latino|" +
             "portuguese|brazil|russian|polish|dutch|netherlands|sweden|swedish|norway|danish|denmark|" +
             "finland|finnish|greek|greece|romania|romanian|hungary|hungarian|czech|slovak|serbia|" +
-            "croatia|bosnia|ex-yu|hebrew|israel|african|vietnam|thai|indonesia|china|chinese|kids\\s*ar|adult|xxx|18\\+)\\b|" +
+            "croatia|bosnia|ex-yu|hebrew|israel|african|vietnam|thai|indonesia|china|chinese|kids\\s*ar|adult|xxx)\\b|" +
+            "\\b18\\+|" +
             "^\\s*(?:ku|al|alb|bg|ir|ar|fr|de|it|es|sw|se|nl|pl|tr|pt|br|ru|gr|ro|no|dk|fi|cz|hu)\\s*[-|:>★✪]+|" +
             "[\\u0600-\\u06FF])",
         RegexOption.IGNORE_CASE
@@ -328,12 +329,12 @@ class XtreamClient(
         }
 
         if (categories.size >= 8) {
-            val prioritized = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false)
+            val prioritized = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false, targetYear = year)
                 .filter { (_, catName) -> !nonTargetForeignCategoryRegex.containsMatchIn(catName) }
-                .take(15)
+                .take(22)
 
-            val deadlineMs = System.currentTimeMillis() + 10_000L
-            for (batch in prioritized.chunked(3)) {
+            val deadlineMs = System.currentTimeMillis() + 14_000L
+            for (batch in prioritized.chunked(4)) {
                 if (System.currentTimeMillis() > deadlineMs && rawCandidates.isNotEmpty()) break
                 coroutineScope {
                     batch.map { (catId, catName) ->
@@ -358,7 +359,7 @@ class XtreamClient(
                 processVodFields(fields, "")
             }
             if (globalScanned == 0 && categories.isNotEmpty()) {
-                val remaining = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false).take(20)
+                val remaining = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false, targetYear = year).take(26)
                 val deadlineMs = System.currentTimeMillis() + 14_000L
                 for ((catId, catName) in remaining) {
                     if (System.currentTimeMillis() > deadlineMs && rawCandidates.isNotEmpty()) break
@@ -747,35 +748,45 @@ class XtreamClient(
         categories: Map<String, String>,
         originalLanguage: String,
         preferHindi: Boolean,
-        isSeries: Boolean
+        isSeries: Boolean,
+        targetYear: String = ""
     ): List<Map.Entry<String, String>> {
         val lang = originalLanguage.trim().lowercase()
+        val year4 = targetYear.trim().take(4)
         return categories.entries.sortedByDescending { (_, catName) ->
             val l = catName.lowercase()
             var weight = 0
             if (nonTargetForeignCategoryRegex.containsMatchIn(catName)) weight -= 20
+            // Avoid actor/franchise/show collections ("INDIANA JONES", "INDIAN IDOL", "BOLLYWOOD BEAUTIES") crowding out main VOD categories
+            val isFalseCollection = l.contains("indiana jones") ||
+                l.contains("indian idol") ||
+                l.contains("collection") ||
+                l.contains("beauties")
+            if (isFalseCollection) weight -= 18
+
             if (preferHindi) {
                 if (l.contains("hindi dub") || l.contains("hin dub")) weight += 10
                 if (l.contains("hindi") || l.contains("bollywood") || l.contains("hin")) weight += 8
-                if (l.contains("indian") || l.contains("india")) weight += 6
+                if (!l.contains("indiana") && (l.contains("indian") || l.contains("india") || l.startsWith("in "))) weight += 7
                 if (l.contains("dual") || (l.contains("multi") && !l.contains("sub"))) weight += 5
             }
             when (lang) {
                 "hi" -> {
-                    if (l.contains("bollywood") || l.contains("hindi") || l.contains("indian")) weight += 7
-                    if (l.contains("4k") && l.contains("indian")) weight += 4
+                    if (!l.contains("indiana") && (l.contains("bollywood") || l.contains("hindi") || l.contains("indian"))) weight += 8
+                    if (l.contains("4k") && l.contains("indian")) weight += 5
                 }
                 "te", "ta", "ml", "kn" -> {
-                    if (l.contains("south") && l.contains("hindi")) weight += 10
-                    if (l.contains("south") || l.contains("hindi dub")) weight += 6
-                    if (l.contains("tamil") || l.contains("telugu") || l.contains("malayalam") || l.contains("kannada")) weight += 2
+                    if (l.contains("south") && l.contains("hindi")) weight += 12
+                    if (l.contains("south") || l.contains("hindi dub")) weight += 7
+                    if (l.contains("tamil") || l.contains("telugu") || l.contains("malayalam") || l.contains("kannada")) weight += 3
                 }
                 "en" -> {
-                    if (l.contains("english") && l.contains("hindi")) weight += 10
-                    if (l.contains("hollywood") && l.contains("hindi")) weight += 10
-                    if (l.contains("english") || l.contains("hollywood")) weight += 5
+                    if (l.contains("english") && l.contains("hindi")) weight += 12
+                    if (l.contains("hollywood") && l.contains("hindi")) weight += 12
+                    if (l.contains("english") || l.contains("hollywood")) weight += 6
                 }
             }
+            if (year4.length == 4 && l.contains(year4)) weight += 10
             if (isSeries && (l.contains("web") || l.contains("netflix") || l.contains("prime") || l.contains("hotstar"))) weight += 4
             if (l.contains("cam")) weight -= 3
             if (l.contains("latest") || l.contains("new") || l.contains("2024") || l.contains("2025") || l.contains("2026") || l.contains("4k") || l.contains("fhd")) weight += 2

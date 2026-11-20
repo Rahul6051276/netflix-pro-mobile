@@ -8,8 +8,8 @@ import java.util.concurrent.TimeUnit
 object NetworkClients {
 
     private val sharedDispatcher: Dispatcher = Dispatcher().apply {
-        maxRequests = 24
-        maxRequestsPerHost = 8
+        maxRequests = 40
+        maxRequestsPerHost = 10
     }
 
     private val sharedConnectionPool = ConnectionPool(
