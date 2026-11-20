@@ -191,6 +191,8 @@ class XtreamMatcherAndResolverTest {
             Triple("Pushpa 2: The Rule", "2024", "te"),
             Triple("Deadpool & Wolverine", "2024", "en")
         )
+        var firstStreamUrl: String? = null
+        var firstStreamHeaders: Map<String, String> = emptyMap()
         for ((title, year, lang) in testTargets) {
             val start = System.currentTimeMillis()
             val streams = client.resolveMovieStreams(
@@ -205,8 +207,52 @@ class XtreamMatcherAndResolverTest {
             println("XTREAM_DIAG_MOVIE[$title]: count=${streams.size}, ms=${System.currentTimeMillis() - start}")
             streams.forEach { s ->
                 println("   -> [${s.languageLabel}|hi=${s.isHindiPriority}|score=${s.matchScore}|pri=${s.priorityScore}] ${s.title} | cat=${s.categoryName} | url=${s.url.replace(pass, "***")}")
+                if (firstStreamUrl == null) {
+                    firstStreamUrl = s.url
+                    firstStreamHeaders = s.headers
+                }
             }
         }
+
+        // 5. Test Series resolution
+        val sStart = System.currentTimeMillis()
+        val seriesStreams = client.resolveSeriesEpisodeStreams(
+            account = account,
+            title = "Mirzapur",
+            originalTitle = "Mirzapur",
+            year = "2018",
+            tmdbId = null,
+            seasonNumber = 1,
+            episodeNumber = 1,
+            preferHindi = true,
+            originalLanguage = "hi"
+        )
+        println("XTREAM_DIAG_SERIES[Mirzapur S01E01]: count=${seriesStreams.size}, ms=${System.currentTimeMillis() - sStart}")
+        seriesStreams.take(3).forEach { s ->
+            println("   -> [${s.languageLabel}|hi=${s.isHindiPriority}|score=${s.matchScore}] ${s.title} | cat=${s.categoryName} | url=${s.url.replace(pass, "***")}")
+        }
+
+        // 6. Test actual video playback HTTP response (single 4KB Range request, closed immediately)
+        firstStreamUrl?.let { mediaUrl ->
+            runCatching {
+                val playerHttp = NetworkClients.createPlayerHttpClient()
+                val reqBuilder = Request.Builder()
+                    .url(mediaUrl)
+                    .header("Range", "bytes=0-4095")
+                firstStreamHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+                playerHttp.newCall(reqBuilder.build()).execute().use { resp ->
+                    val contentType = resp.header("Content-Type").orEmpty()
+                    val contentLength = resp.header("Content-Length").orEmpty()
+                    val contentRange = resp.header("Content-Range").orEmpty()
+                    val bytes = resp.body?.bytes() ?: ByteArray(0)
+                    val hexHead = bytes.take(12).joinToString(" ") { "%02X".format(it) }
+                    println("XTREAM_DIAG_PLAYBACK_PROBE: code=${resp.code}, finalHost=${resp.request.url.host}, type=$contentType, len=$contentLength, range=$contentRange, readBytes=${bytes.size}, hexHead=$hexHead")
+                }
+            }.onFailure { e ->
+                println("XTREAM_DIAG_PLAYBACK_PROBE_ERR: ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+        Unit
     }
 
     @Test
