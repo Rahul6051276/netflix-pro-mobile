@@ -24,16 +24,6 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
-/**
- * High-reliability, Low-RAM Streaming Xtream Codes IPTV engine.
- * Works purely from user/Gist configured source settings (never hardcoding credentials):
- * - Clean URL normalization, User-Agent fallback retry, UTF-8 BOM handling, and BOTH JSONArray
- *   and PHP associative JSONObject streaming pull-parsing in O(1) RAM.
- * - Reads both `category_id` and XUI.one multi-category `category_ids` arrays so Hindi/Dubbed
- *   category tags are never missed.
- * - Calls `get_vod_streams`, `get_vod_info`, `get_series`, and `get_series_info`, validating
- *   stream IDs and container extensions cleanly before building `/movie/...` and `/series/...` URLs.
- */
 class XtreamClient(
     private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 10, readSeconds = 30)
 ) {
@@ -57,7 +47,6 @@ class XtreamClient(
         if (normalizedAccount.baseUrl.isBlank()) return@withContext emptyList()
         val results = mutableListOf<MediaItem>()
 
-        // Stream VOD items and stop reading the HTTP stream as soon as limitPerType is reached
         var vodCount = 0
         streamPlayerApiArray(normalizedAccount, "get_vod_streams") { fields ->
             if (vodCount >= limitPerType) return@streamPlayerApiArray false
@@ -95,7 +84,6 @@ class XtreamClient(
             vodCount < limitPerType
         }
 
-        // Stream Series items and stop immediately once limitPerType is collected
         var seriesCount = 0
         streamPlayerApiArray(normalizedAccount, "get_series") { fields ->
             if (seriesCount >= limitPerType) return@streamPlayerApiArray false
@@ -188,7 +176,10 @@ class XtreamClient(
         val rawCandidates = mutableListOf<VodCandidate>()
 
         fun processVodFields(fields: Map<String, String>, fallbackCategoryName: String): Boolean {
-            val rawName = fields["name"].orEmpty().ifBlank { fields["title"].orEmpty() }.trim()
+            val rawName = fields["name"].orEmpty()
+                .ifBlank { fields["title"].orEmpty() }
+                .ifBlank { fields["o_name"].orEmpty() }
+                .trim()
             if (rawName.isBlank()) return true
 
             val entryTmdb = fields["tmdb"]?.toIntOrNull() ?: fields["tmdb_id"]?.toIntOrNull()
@@ -206,7 +197,8 @@ class XtreamClient(
                 targetYear = year,
                 targetTmdbId = tmdbId
             )
-            if (matchScore < 72) return true
+            // Lowered threshold from 72 -> 64 so valid Xtream titles with extra tags/year variations are captured
+            if (matchScore < 64) return true
 
             val streamId = validateStreamId(fields["stream_id"], fields["id"], fields["vod_id"])
             if (streamId.isBlank()) return true
@@ -230,12 +222,12 @@ class XtreamClient(
                     isHindiHint = hindiHint
                 )
             )
-            if (rawCandidates.size > 24) {
+            if (rawCandidates.size > 30) {
                 rawCandidates.sortWith(
                     compareByDescending<VodCandidate> { if (preferHindi) it.isHindiHint else false }
                         .thenByDescending { it.matchScore }
                 )
-                while (rawCandidates.size > 12) rawCandidates.removeAt(rawCandidates.lastIndex)
+                while (rawCandidates.size > 15) rawCandidates.removeAt(rawCandidates.lastIndex)
             }
             return true
         }
@@ -245,14 +237,13 @@ class XtreamClient(
             processVodFields(fields, "")
         }
 
-        // 2. Category fallback: if server restricts or truncates unfiltered get_vod_streams, scan categories
-        val shouldScanCategories = categories.isNotEmpty() && (
-            globalScanned == 0 || (globalScanned in 1..400 && rawCandidates.isEmpty() && categories.size > 1)
-            )
+        // 2. Category fallback: whenever unfiltered get_vod_streams yields 0 matches (or 0 items),
+        //    scan prioritized Hindi/Bollywood/South/Hollywood categories directly!
+        val shouldScanCategories = categories.isNotEmpty() && rawCandidates.isEmpty()
         if (shouldScanCategories) {
             val orderedCategories = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false)
-            val maxCategoriesToScan = if (globalScanned == 0) orderedCategories.size else minOf(orderedCategories.size, 14)
-            val deadlineMs = System.currentTimeMillis() + 20_000L
+            val maxCategoriesToScan = if (globalScanned == 0) orderedCategories.size else minOf(orderedCategories.size, 18)
+            val deadlineMs = System.currentTimeMillis() + 18_000L
             for ((catId, catName) in orderedCategories.take(maxCategoriesToScan)) {
                 if (System.currentTimeMillis() > deadlineMs && rawCandidates.isNotEmpty()) break
                 streamPlayerApiArray(
@@ -271,13 +262,11 @@ class XtreamClient(
                 compareByDescending<VodCandidate> { if (preferHindi) it.isHindiHint else false }
                     .thenByDescending { it.matchScore }
             )
-            .take(5)
+            .take(6)
 
         val resolved = mutableListOf<ResolvedStream>()
         val targetYearNum = year.take(4).toIntOrNull()
 
-        // 3. Validate & enrich top VOD matches via `get_vod_info` to confirm stream_id, container_extension,
-        //    TMDB ID, release year, audio track tags, and optional direct_source
         for ((index, cand) in topCandidates.withIndex()) {
             val info = if (index < 4) fetchVodInfo(normalizedAccount, cand.streamId) else null
 
@@ -286,15 +275,15 @@ class XtreamClient(
                 if (tmdbId != null && info.tmdbId != null && tmdbId > 0 && info.tmdbId > 0) {
                     if (tmdbId == info.tmdbId) {
                         effectiveMatchScore = 100
-                    } else if (cand.matchScore < 95) {
-                        continue // Conflicting TMDB ID confirmed by provider metadata
+                    } else if (cand.matchScore < 92) {
+                        continue
                     }
                 }
                 val infoYearNum = info.releaseYear.take(4).toIntOrNull()
-                if (effectiveMatchScore < 100 && infoYearNum != null && targetYearNum != null &&
-                    abs(infoYearNum - targetYearNum) > 1
+                if (effectiveMatchScore < 98 && infoYearNum != null && targetYearNum != null &&
+                    abs(infoYearNum - targetYearNum) > 2
                 ) {
-                    continue // Confirmed release year mismatch
+                    continue
                 }
             }
 
@@ -327,7 +316,7 @@ class XtreamClient(
                 compareByDescending<ResolvedStream> { if (preferHindi) it.isHindiPriority else false }
                     .thenByDescending { it.priorityScore }
             )
-            .take(6)
+            .take(8)
     }
 
     suspend fun resolveSeriesEpisodeStreams(
@@ -357,7 +346,10 @@ class XtreamClient(
         val matched = mutableListOf<MatchedSeries>()
 
         fun processSeriesFields(fields: Map<String, String>, fallbackCategoryName: String): Boolean {
-            val rawName = fields["name"].orEmpty().ifBlank { fields["title"].orEmpty() }.trim()
+            val rawName = fields["name"].orEmpty()
+                .ifBlank { fields["title"].orEmpty() }
+                .ifBlank { fields["o_name"].orEmpty() }
+                .trim()
             if (rawName.isBlank()) return true
 
             val entryTmdb = fields["tmdb"]?.toIntOrNull() ?: fields["tmdb_id"]?.toIntOrNull()
@@ -375,7 +367,7 @@ class XtreamClient(
                 targetYear = year,
                 targetTmdbId = tmdbId
             )
-            if (score < 72) return true
+            if (score < 64) return true
 
             val sid = validateStreamId(fields["series_id"], fields["id"])
             if (sid.isBlank()) return true
@@ -386,29 +378,25 @@ class XtreamClient(
                 probe.contains("bolly") || probe.contains("dual") || probe.contains("multi")
 
             matched.add(MatchedSeries(sid, rawName, catName, score, hindiHint))
-            if (matched.size > 16) {
+            if (matched.size > 20) {
                 matched.sortWith(
                     compareByDescending<MatchedSeries> { if (preferHindi) it.isHindiHint else false }
                         .thenByDescending { it.matchScore }
                 )
-                while (matched.size > 8) matched.removeAt(matched.lastIndex)
+                while (matched.size > 10) matched.removeAt(matched.lastIndex)
             }
             return true
         }
 
-        // 1. Stream ALL Series across ALL categories in O(1) RAM
         val globalScanned = streamPlayerApiArray(normalizedAccount, "get_series") { fields ->
             processSeriesFields(fields, "")
         }
 
-        // 2. Category fallback: if server restricts or truncates unfiltered get_series, scan categories
-        val shouldScanCategories = categories.isNotEmpty() && (
-            globalScanned == 0 || (globalScanned in 1..400 && matched.isEmpty() && categories.size > 1)
-            )
+        val shouldScanCategories = categories.isNotEmpty() && matched.isEmpty()
         if (shouldScanCategories) {
             val orderedCategories = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = true)
-            val maxCategoriesToScan = if (globalScanned == 0) orderedCategories.size else minOf(orderedCategories.size, 14)
-            val deadlineMs = System.currentTimeMillis() + 20_000L
+            val maxCategoriesToScan = if (globalScanned == 0) orderedCategories.size else minOf(orderedCategories.size, 18)
+            val deadlineMs = System.currentTimeMillis() + 18_000L
             for ((catId, catName) in orderedCategories.take(maxCategoriesToScan)) {
                 if (System.currentTimeMillis() > deadlineMs && matched.isNotEmpty()) break
                 streamPlayerApiArray(
@@ -427,7 +415,7 @@ class XtreamClient(
                 compareByDescending<MatchedSeries> { if (preferHindi) it.isHindiHint else false }
                     .thenByDescending { it.matchScore }
             )
-            .take(4)
+            .take(5)
 
         val resolved = mutableListOf<ResolvedStream>()
         val targetYearNum = year.take(4).toIntOrNull()
@@ -441,18 +429,17 @@ class XtreamClient(
             if (tmdbId != null && parsed.tmdbId != null && tmdbId > 0 && parsed.tmdbId > 0) {
                 if (tmdbId == parsed.tmdbId) {
                     effectiveScore = 100
-                } else if (s.matchScore < 95) {
+                } else if (s.matchScore < 92) {
                     continue
                 }
             }
             val infoYearNum = parsed.releaseYear.take(4).toIntOrNull()
-            if (effectiveScore < 100 && infoYearNum != null && targetYearNum != null &&
-                abs(infoYearNum - targetYearNum) > 2
+            if (effectiveScore < 98 && infoYearNum != null && targetYearNum != null &&
+                abs(infoYearNum - targetYearNum) > 3
             ) {
                 continue
             }
 
-            // Look up requested season & episode; also handle panels that split each season into its own series entry
             val pinnedSeason = explicitSeasonInNameRegex.find(s.rawName)?.groupValues?.getOrNull(1)?.toIntOrNull()
             val ep = parsed.episodesBySeason[seasonNumber]?.firstOrNull { it.episodeNumber == episodeNumber }
                 ?: parsed.episodesBySeason.values.flatten().firstOrNull {
@@ -649,7 +636,7 @@ class XtreamClient(
         originalLanguage: String,
         preferHindi: Boolean,
         isSeries: Boolean
-    ): List<Map.Entry<String, String>> {
+    ): List> {
         val lang = originalLanguage.trim().lowercase()
         return categories.entries.sortedByDescending { (_, catName) ->
             val l = catName.lowercase()
@@ -711,13 +698,6 @@ class XtreamClient(
         return map
     }
 
-    /**
-     * Pull-parses an Xtream player_api.php JSON response one object at a time directly from the
-     * network InputStream using JsonReader, keeping peak RAM constant (~16 KB) regardless of
-     * whether the provider returns 500 or 60,000 items.
-     * Supports UTF-8 BOM, standard JSONArray (`[{...}]`), PHP associative JSONObject (`{"0": {...}}`),
-     * and XUI.one `category_ids` arrays.
-     */
     private fun streamPlayerApiArray(
         account: XtreamAccountConfig,
         action: String,
@@ -958,10 +938,6 @@ class XtreamClient(
         private const val FALLBACK_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 
-        /**
-         * Normalizes any configured Xtream server URL (trimming trailing slashes and endpoint
-         * suffixes like `/player_api.php`, `/get.php`, `/panel_api.php`, `/xmltv.php`, `/c`).
-         */
         fun normalizeBaseUrl(raw: String): String {
             var trimmed = raw.trim()
             if (trimmed.isBlank()) return ""
