@@ -3,6 +3,8 @@ package com.example.ui.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import coil.Coil
+import com.example.NetflixProApplication
 import com.example.data.local.AppDatabase
 import com.example.data.local.AppPreferences
 import com.example.data.local.SavedSourceEntity
@@ -162,11 +164,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _globalSnackbar = MutableStateFlow<String?>(null)
     val globalSnackbar: StateFlow<String?> = _globalSnackbar.asStateFlow()
 
+    private var homeFeedJob: Job? = null
+    private var gistJob: Job? = null
+    private var detailsJob: Job? = null
+    private var categoryJob: Job? = null
+    private var resolveJob: Job? = null
     private var searchJob: Job? = null
 
+    private val memoryTrimListener: () -> Unit = {
+        repository.trimTransientMemory()
+    }
+
     init {
+        NetflixProApplication.registerMemoryTrimListener(memoryTrimListener)
         refreshHomeFeed()
         syncGistInBackground()
+    }
+
+    override fun onCleared() {
+        NetflixProApplication.unregisterMemoryTrimListener(memoryTrimListener)
+        homeFeedJob?.cancel()
+        gistJob?.cancel()
+        detailsJob?.cancel()
+        categoryJob?.cancel()
+        resolveJob?.cancel()
+        searchJob?.cancel()
+        repository.trimTransientMemory()
+        super.onCleared()
     }
 
     fun selectTab(tab: MobileTab) {
@@ -178,7 +202,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshHomeFeed() {
-        viewModelScope.launch {
+        homeFeedJob?.cancel()
+        homeFeedJob = viewModelScope.launch {
             _homeState.update { it.copy(isLoading = true) }
             val feed = repository.loadHomeFeed()
             _homeState.value = HomeUiState(
@@ -194,7 +219,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun syncGistInBackground() {
-        viewModelScope.launch {
+        gistJob?.cancel()
+        gistJob = viewModelScope.launch {
             _settingsState.update { it.copy(isSyncingGist = true) }
             val bundle = repository.syncGistBundle(forceRefresh = false)
             _settingsState.update {
@@ -208,12 +234,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // Detail Sheet
     fun openDetails(item: MediaItem) {
+        detailsJob?.cancel()
         _detailState.value = DetailSheetState(
             item = item,
             details = MediaDetails(item = item),
             isLoadingDetails = true
         )
-        viewModelScope.launch {
+        detailsJob = viewModelScope.launch {
             val details = repository.fetchDetails(item)
             val firstSeason = details.seasons.firstOrNull()?.seasonNumber ?: 1
             _detailState.update {
@@ -232,8 +259,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectSeason(seasonNumber: Int) {
         val details = _detailState.value.details ?: return
+        detailsJob?.cancel()
         _detailState.update { it.copy(selectedSeason = seasonNumber, isLoadingEpisodes = true) }
-        viewModelScope.launch {
+        detailsJob = viewModelScope.launch {
             loadSeasonEpisodes(details, seasonNumber)
         }
     }
@@ -250,12 +278,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeDetails() {
+        detailsJob?.cancel()
+        resolveJob?.cancel()
+        _globalResolvingMessage.value = null
         _detailState.value = DetailSheetState()
     }
 
+    fun cancelActiveResolution() {
+        resolveJob?.cancel()
+        _globalResolvingMessage.value = null
+        _detailState.update {
+            it.copy(
+                isResolvingStream = false,
+                resolutionStatus = ""
+            )
+        }
+    }
+
     /**
-     * Direct "Watch Now" -> Auto Stream Resolver -> Mobile Media Player flow.
-     * Works from Hero Banner, Continue Watching, Detail Sheet, or Series Episode selection.
+     * Instant-open Media Player + Parallel Progressive Multi-Source Resolution:
+     * Opens MobileVideoPlayerScreen immediately on "Watch Now" or episode click, then resolves
+     * Stalker, Xtream, and Stremio sources concurrently in the background, streaming each resolved
+     * link live into the player's "Sources" list while auto-playing the first working stream.
      */
     fun watchNow(
         item: MediaItem,
@@ -263,31 +307,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         seasonEpisodes: List<EpisodeInfo> = emptyList(),
         fromDetailSheet: Boolean = false
     ) {
-        viewModelScope.launch {
-            if (fromDetailSheet) {
-                _detailState.update {
-                    it.copy(
-                        isResolvingStream = true,
-                        resolutionStatus = "Resolving best stream…",
-                        resolutionError = null
-                    )
-                }
-            } else {
-                _globalResolvingMessage.value = "Resolving ${item.title}…"
+        resolveJob?.cancel()
+        _globalResolvingMessage.value = null
+        if (fromDetailSheet) {
+            _detailState.update {
+                it.copy(
+                    isResolvingStream = false,
+                    resolutionStatus = "",
+                    resolutionError = null
+                )
+            }
+        }
+
+        val sessionId = java.util.UUID.randomUUID().toString()
+        _playbackSession.value = PlaybackSession(
+            sessionId = sessionId,
+            mediaItem = item,
+            streams = emptyList(),
+            activeStreamIndex = 0,
+            seasonNumber = episode?.seasonNumber,
+            episodeNumber = episode?.episodeNumber,
+            episodeTitle = episode?.title,
+            seasonEpisodes = seasonEpisodes,
+            startPositionMs = 0L,
+            isResolvingMore = true,
+            resolutionStatus = "Connecting to Stalker, Xtream & Stremio sources…",
+            completedSources = 0,
+            totalSources = 0,
+            resolutionError = null
+        )
+
+        resolveJob = viewModelScope.launch {
+            val savedPos = repository.getSavedPositionMs(item.id)
+            _playbackSession.update { current ->
+                if (current?.sessionId == sessionId) current.copy(startPositionMs = savedPos) else current
             }
 
-            // If user taps Watch Now directly on a Series from Home/Hero without selecting an episode,
-            // auto-select S1E1 (or resume episode from Continue Watching) seamlessly!
+            // If user taps Watch Now on a Series without selecting an episode, resolve S1E1 or resume episode
             var targetEpisode = episode
             var targetSeasonEpisodes = seasonEpisodes
             var imdbId = _detailState.value.details?.takeIf { it.item.id == item.id }?.imdbId ?: item.imdbId
 
             if (item.mediaType == MediaType.SERIES && targetEpisode == null) {
-                val statusUpdater: (String) -> Unit = { msg ->
-                    if (fromDetailSheet) _detailState.update { it.copy(resolutionStatus = msg) }
-                    else _globalResolvingMessage.value = msg
+                _playbackSession.update { current ->
+                    if (current?.sessionId == sessionId) {
+                        current.copy(resolutionStatus = "Loading series episode info…")
+                    } else current
                 }
-                statusUpdater("Loading series episode info…")
                 val details = _detailState.value.details?.takeIf { it.item.id == item.id }
                     ?: repository.fetchDetails(item)
                 imdbId = details.imdbId ?: imdbId
@@ -307,65 +373,90 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         episodeNumber = 1,
                         title = "Episode 1"
                     )
+
+                _playbackSession.update { current ->
+                    if (current?.sessionId == sessionId) {
+                        current.copy(
+                            seasonNumber = targetEpisode.seasonNumber,
+                            episodeNumber = targetEpisode.episodeNumber,
+                            episodeTitle = targetEpisode.title,
+                            seasonEpisodes = targetSeasonEpisodes
+                        )
+                    } else current
+                }
             }
 
-            val streams = repository.resolveStreamsForPlayback(
+            val preferHindi = preferences.value.preferHindiAudio
+            repository.resolveStreamsProgressively(
                 mediaItem = item,
                 imdbId = imdbId,
-                episode = targetEpisode,
-                onStatusUpdate = { status ->
-                    if (fromDetailSheet) {
-                        _detailState.update { it.copy(resolutionStatus = status) }
+                episode = targetEpisode
+            ).collect { event ->
+                _playbackSession.update { current ->
+                    if (current == null || current.sessionId != sessionId) return@update current
+
+                    val mergedStreams = if (event.newStreams.isNotEmpty()) {
+                        val byUrl = LinkedHashMap<String, com.example.data.model.ResolvedStream>()
+                        current.streams.forEach { byUrl[it.url] = it }
+                        event.newStreams.forEach { incoming ->
+                            val existing = byUrl[incoming.url]
+                            if (existing == null || incoming.priorityScore > existing.priorityScore || incoming.isVerifiedReachable) {
+                                byUrl[incoming.url] = incoming
+                            }
+                        }
+                        StreamResolver.sortStreams(byUrl.values.toList(), preferHindi)
                     } else {
-                        _globalResolvingMessage.value = status
+                        current.streams
                     }
-                }
-            )
 
-            _globalResolvingMessage.value = null
-
-            if (streams.isEmpty()) {
-                val msg = "No playable stream found across active sources. Check your Gist URL or individual sources in Settings."
-                if (fromDetailSheet) {
-                    _detailState.update {
-                        it.copy(
-                            isResolvingStream = false,
-                            resolutionError = msg
-                        )
+                    val finishedEmptyError = if (event.isFinished && mergedStreams.isEmpty()) {
+                        "No playable stream found across active Gist or individual sources. Check Settings → Sources."
+                    } else {
+                        null
                     }
-                } else {
-                    _globalSnackbar.value = msg
-                }
-                return@launch
-            }
 
-            val savedPos = repository.getSavedPositionMs(item.id)
-            if (fromDetailSheet) {
-                _detailState.update {
-                    it.copy(
-                        isResolvingStream = false,
-                        resolutionStatus = "",
-                        resolutionError = null
+                    current.copy(
+                        streams = mergedStreams,
+                        isResolvingMore = !event.isFinished,
+                        resolutionStatus = event.statusMessage.ifBlank { current.resolutionStatus },
+                        completedSources = event.completedSources,
+                        totalSources = event.totalSources,
+                        resolutionError = finishedEmptyError
                     )
                 }
             }
-
-            _playbackSession.value = PlaybackSession(
-                mediaItem = item,
-                streams = streams,
-                activeStreamIndex = 0,
-                seasonNumber = targetEpisode?.seasonNumber,
-                episodeNumber = targetEpisode?.episodeNumber,
-                episodeTitle = targetEpisode?.title,
-                seasonEpisodes = targetSeasonEpisodes,
-                startPositionMs = savedPos
-            )
         }
+    }
+
+    fun retryCurrentPlayback() {
+        val current = _playbackSession.value ?: return
+        val ep = if (current.seasonNumber != null && current.episodeNumber != null) {
+            current.seasonEpisodes.firstOrNull {
+                it.seasonNumber == current.seasonNumber && it.episodeNumber == current.episodeNumber
+            } ?: EpisodeInfo(
+                id = "${current.mediaItem.id}_s${current.seasonNumber}_e${current.episodeNumber}",
+                seasonNumber = current.seasonNumber,
+                episodeNumber = current.episodeNumber,
+                title = current.episodeTitle ?: "Episode ${current.episodeNumber}"
+            )
+        } else {
+            null
+        }
+        watchNow(
+            item = current.mediaItem,
+            episode = ep,
+            seasonEpisodes = current.seasonEpisodes,
+            fromDetailSheet = false
+        )
+    }
+
+    fun openSettingsFromPlayer() {
+        closePlayer()
+        openSettings()
     }
 
     fun playNextEpisode(currentSession: PlaybackSession) {
         val next = currentSession.nextEpisode ?: return
-        _playbackSession.value = null
         watchNow(
             item = currentSession.mediaItem,
             episode = next,
@@ -388,6 +479,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closePlayer() {
+        resolveJob?.cancel()
         _playbackSession.value = null
     }
 
@@ -439,6 +531,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openOttPlatform(platform: OttPlatform) {
+        categoryJob?.cancel()
         _categoryState.value = CategoryGridState(
             isOpen = true,
             title = platform.name,
@@ -447,13 +540,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isLoading = true,
             ottPlatform = platform
         )
-        viewModelScope.launch {
+        categoryJob = viewModelScope.launch {
             val items = repository.discoverByOtt(platform, SortOption.POPULAR)
             _categoryState.update { it.copy(items = items, isLoading = false) }
         }
     }
 
     fun openGenreCategory(genre: GenreCategory) {
+        categoryJob?.cancel()
         _categoryState.value = CategoryGridState(
             isOpen = true,
             title = genre.name,
@@ -462,7 +556,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isLoading = true,
             genreCategory = genre
         )
-        viewModelScope.launch {
+        categoryJob = viewModelScope.launch {
             val items = repository.discoverByGenre(genre, SortOption.POPULAR)
             _categoryState.update { it.copy(items = items, isLoading = false) }
         }
@@ -471,14 +565,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateCategorySort(sortOption: SortOption) {
         val current = _categoryState.value
         if (current.ottPlatform != null) {
+            categoryJob?.cancel()
             _categoryState.update { it.copy(sortOption = sortOption, isLoading = true) }
-            viewModelScope.launch {
+            categoryJob = viewModelScope.launch {
                 val items = repository.discoverByOtt(current.ottPlatform, sortOption)
                 _categoryState.update { it.copy(items = items, isLoading = false) }
             }
         } else if (current.genreCategory != null) {
+            categoryJob?.cancel()
             _categoryState.update { it.copy(sortOption = sortOption, isLoading = true) }
-            viewModelScope.launch {
+            categoryJob = viewModelScope.launch {
                 val items = repository.discoverByGenre(current.genreCategory, sortOption)
                 _categoryState.update { it.copy(items = items, isLoading = false) }
             }
@@ -493,6 +589,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeCategoryGrid() {
+        categoryJob?.cancel()
         _categoryState.value = CategoryGridState(isOpen = false)
     }
 
@@ -590,7 +687,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearCacheAndReload() {
         viewModelScope.launch {
             repository.clearCatalogCache()
-            _settingsState.update { it.copy(statusBanner = "Catalog cache cleared & refreshing…") }
+            runCatching { Coil.imageLoader(getApplication()).memoryCache?.clear() }
+            _settingsState.update { it.copy(statusBanner = "Memory & cache cleared — refreshing…") }
             refreshHomeFeed()
         }
     }

@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -144,8 +145,10 @@ fun GestureHudOverlay(
 @Composable
 fun AvailableStreamsDrawer(
     streams: List<ResolvedStream>,
-    activeIndex: Int,
-    onSelectStream: (Int) -> Unit,
+    activeStreamUrl: String?,
+    isResolvingMore: Boolean,
+    resolutionStatus: String,
+    onSelectStream: (ResolvedStream) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -165,17 +168,35 @@ fun AvailableStreamsDrawer(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Available Streams",
+                        text = "Sources (${streams.size})",
                         style = MaterialTheme.typography.titleLarge,
                         color = NetflixTextPrimary
                     )
-                    Text(
-                        text = "${streams.size} source(s) resolved",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NetflixTextSecondary
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (isResolvingMore) {
+                            CircularProgressIndicator(
+                                color = NetflixRed,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
+                        Text(
+                            text = if (isResolvingMore) {
+                                resolutionStatus.ifBlank { "Scanning more sources…" }
+                            } else {
+                                "${streams.size} source(s) resolved"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isResolvingMore) NetflixMatchGreen else NetflixTextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 IconButton(
                     onClick = onDismiss,
@@ -185,127 +206,152 @@ fun AvailableStreamsDrawer(
                 }
             }
 
-            LazyColumn(
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                itemsIndexed(streams, key = { idx, s -> "${s.id}_$idx" }) { index, stream ->
-                    val isActive = index == activeIndex
-                    val engineColor = when (stream.engine) {
-                        SourceEngine.STALKER -> NetflixPurple
-                        SourceEngine.XTREAM -> NetflixBlue
-                        SourceEngine.STREMIO -> NetflixMatchGreen
-                        SourceEngine.CLOUD -> NetflixGold
+            if (streams.isEmpty()) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(24.dp)
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        if (isResolvingMore) {
+                            CircularProgressIndicator(
+                                color = NetflixRed,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text(
+                                text = resolutionStatus.ifBlank { "Searching Stalker, Xtream & Stremio…" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = NetflixTextSecondary
+                            )
+                        } else {
+                            Text(
+                                text = "No streams found for this title across active sources.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = NetflixTextSecondary
+                            )
+                        }
                     }
+                }
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    itemsIndexed(streams, key = { idx, s -> "${s.url}_$idx" }) { index, stream ->
+                        val isActive = stream.url == activeStreamUrl
+                        val engineColor = when (stream.engine) {
+                            SourceEngine.STALKER -> NetflixPurple
+                            SourceEngine.XTREAM -> NetflixBlue
+                            SourceEngine.STREMIO -> NetflixMatchGreen
+                            SourceEngine.CLOUD -> NetflixGold
+                        }
 
-                    Surface(
-                        color = if (isActive) NetflixRed.copy(alpha = 0.18f) else NetflixSurface,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = if (isActive) NetflixRed else NetflixDivider
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onSelectStream(index) }
-                            .testTag("stream_option_$index")
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(engineColor.copy(alpha = 0.22f))
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                        Surface(
+                            color = if (isActive) NetflixRed.copy(alpha = 0.18f) else NetflixSurface,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (isActive) NetflixRed else NetflixDivider
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelectStream(stream) }
+                                .testTag("stream_option_$index")
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Text(
-                                        text = stream.engine.badge,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = engineColor,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(NetflixSurfaceVariant)
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        text = stream.quality,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = NetflixTextPrimary,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                                if (stream.isHindiPriority) {
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(4.dp))
-                                            .background(NetflixMatchGreen.copy(alpha = 0.2f))
+                                            .background(engineColor.copy(alpha = 0.22f))
                                             .padding(horizontal = 6.dp, vertical = 2.dp)
                                     ) {
                                         Text(
-                                            text = stream.languageLabel,
+                                            text = stream.engine.badge,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = NetflixMatchGreen,
+                                            color = engineColor,
                                             fontWeight = FontWeight.Bold
                                         )
                                     }
-                                }
-                                if (stream.isVerifiedReachable) {
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(4.dp))
-                                            .background(NetflixMatchGreen.copy(alpha = 0.16f))
-                                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                                            .background(NetflixSurfaceVariant)
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
                                     ) {
                                         Text(
-                                            text = "OK",
+                                            text = stream.quality,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = NetflixMatchGreen,
+                                            color = NetflixTextPrimary,
                                             fontWeight = FontWeight.Bold
                                         )
                                     }
+                                    if (stream.isHindiPriority) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(NetflixMatchGreen.copy(alpha = 0.2f))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = stream.languageLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = NetflixMatchGreen,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                    if (stream.isVerifiedReachable) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(NetflixMatchGreen.copy(alpha = 0.16f))
+                                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = "OK",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = NetflixMatchGreen,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    if (isActive) {
+                                        Icon(
+                                            imageVector = Icons.Default.PlayArrow,
+                                            contentDescription = "Playing",
+                                            tint = NetflixRed,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
-                                Spacer(modifier = Modifier.weight(1f))
-                                if (isActive) {
-                                    Icon(
-                                        imageVector = Icons.Default.PlayArrow,
-                                        contentDescription = "Playing",
-                                        tint = NetflixRed,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
 
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = stream.title,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = NetflixTextPrimary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            val sourceMeta = buildString {
-                                append(stream.sourceName)
-                                if (stream.categoryName.isNotBlank()) {
-                                    append(" • ")
-                                    append(stream.categoryName)
-                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = stream.title,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = NetflixTextPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = stream.sourceName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = NetflixTextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
-                            Text(
-                                text = sourceMeta,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = NetflixTextMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
                         }
                     }
                 }

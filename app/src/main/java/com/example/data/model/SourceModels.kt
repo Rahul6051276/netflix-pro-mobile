@@ -68,14 +68,20 @@ data class ResolvedStream(
 )
 
 data class PlaybackSession(
+    val sessionId: String = java.util.UUID.randomUUID().toString(),
     val mediaItem: MediaItem,
-    val streams: List<ResolvedStream>,
+    val streams: List<ResolvedStream> = emptyList(),
     val activeStreamIndex: Int = 0,
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
     val episodeTitle: String? = null,
     val seasonEpisodes: List<EpisodeInfo> = emptyList(),
-    val startPositionMs: Long = 0L
+    val startPositionMs: Long = 0L,
+    val isResolvingMore: Boolean = false,
+    val resolutionStatus: String = "",
+    val completedSources: Int = 0,
+    val totalSources: Int = 0,
+    val resolutionError: String? = null
 ) {
     val displayTitle: String
         get() = if (seasonNumber != null && episodeNumber != null) {

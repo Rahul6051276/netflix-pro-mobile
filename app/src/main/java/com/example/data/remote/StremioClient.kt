@@ -18,75 +18,87 @@ import java.util.concurrent.TimeUnit
  * stream resolution, proxy header extraction, and catalog fallback browsing.
  */
 class StremioClient(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 8, readSeconds = 10)
 ) {
     suspend fun resolveStreams(
         addon: StremioAddonConfig,
-        imdbId: String,
+        imdbId: String?,
+        tmdbId: Int? = null,
         mediaType: MediaType,
         seasonNumber: Int? = null,
-        episodeNumber: Int? = null
+        episodeNumber: Int? = null,
+        preferHindi: Boolean = true,
+        originalLanguage: String = ""
     ): List<ResolvedStream> = withContext(Dispatchers.IO) {
-        if (imdbId.isBlank()) return@withContext emptyList()
-        val baseUrl = normalizeAddonBaseUrl(addon.manifestUrl)
-        val endpoint = if (mediaType == MediaType.SERIES && seasonNumber != null && episodeNumber != null) {
-            "$baseUrl/stream/series/$imdbId:$seasonNumber:$episodeNumber.json"
-        } else {
-            "$baseUrl/stream/movie/$imdbId.json"
+        val lookupIds = buildList {
+            imdbId?.trim()?.takeIf { it.startsWith("tt") }?.let { add(it) }
+            tmdbId?.takeIf { it > 0 }?.let { add("tmdb:$it") }
         }
+        if (lookupIds.isEmpty()) return@withContext emptyList()
 
-        val body = executeGet(endpoint) ?: return@withContext emptyList()
-        runCatching {
-            val streamsArr = JSONObject(body).optJSONArray("streams") ?: return@withContext emptyList()
-            buildList {
-                for (i in 0 until streamsArr.length()) {
-                    val obj = streamsArr.optJSONObject(i) ?: continue
-                    val streamUrl = obj.optString("url").trim()
-                        .ifBlank { obj.optString("externalUrl").trim() }
-                    if (!streamUrl.startsWith("http://") && !streamUrl.startsWith("https://")) continue
-
-                    val namePart = obj.optString("name", "").trim()
-                    val titlePart = obj.optString("title", "").ifBlank { obj.optString("description", "") }.trim()
-                    val combinedLabel = listOf(namePart, titlePart).filter { it.isNotBlank() }.joinToString(" • ")
-
-                    val headers = mutableMapOf<String, String>()
-                    val proxyHeaders = obj.optJSONObject("behaviorHints")
-                        ?.optJSONObject("proxyHeaders")
-                        ?.optJSONObject("request")
-                    if (proxyHeaders != null) {
-                        val keys = proxyHeaders.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                            val v = proxyHeaders.optString(k)
-                            if (v.isNotBlank()) headers[k] = v
-                        }
-                    }
-
-                    val subtitles = mutableListOf<String>()
-                    val subArr = obj.optJSONArray("subtitles") ?: JSONArray()
-                    for (s in 0 until subArr.length()) {
-                        val subUrl = subArr.optJSONObject(s)?.optString("url").orEmpty()
-                        if (subUrl.startsWith("http")) subtitles.add(subUrl)
-                    }
-
-                    add(
-                        StreamMetaParser.buildResolvedStream(
-                            id = "stremio_${addon.id}_${i}_${streamUrl.hashCode()}",
-                            rawTitle = combinedLabel.ifBlank { addon.name },
-                            url = streamUrl,
-                            engine = SourceEngine.STREMIO,
-                            sourceName = addon.name,
-                            headers = headers,
-                            subtitleUrls = subtitles
-                        )
-                    )
-                }
+        val baseUrl = normalizeAddonBaseUrl(addon.manifestUrl)
+        for (contentId in lookupIds) {
+            val endpoint = if (mediaType == MediaType.SERIES && seasonNumber != null && episodeNumber != null) {
+                "$baseUrl/stream/series/$contentId:$seasonNumber:$episodeNumber.json"
+            } else {
+                "$baseUrl/stream/movie/$contentId.json"
             }
-        }.getOrDefault(emptyList())
+
+            val body = executeGet(endpoint) ?: continue
+            val parsed = runCatching {
+                val streamsArr = JSONObject(body).optJSONArray("streams") ?: return@runCatching emptyList()
+                buildList {
+                    for (i in 0 until streamsArr.length()) {
+                        val obj = streamsArr.optJSONObject(i) ?: continue
+                        val streamUrl = obj.optString("url").trim()
+                            .ifBlank { obj.optString("externalUrl").trim() }
+                        if (!streamUrl.startsWith("http://") && !streamUrl.startsWith("https://")) continue
+
+                        val namePart = obj.optString("name", "").trim()
+                        val titlePart = obj.optString("title", "").ifBlank { obj.optString("description", "") }.trim()
+                        val combinedLabel = listOf(namePart, titlePart).filter { it.isNotBlank() }.joinToString(" • ")
+
+                        val headers = mutableMapOf<String, String>()
+                        val proxyHeaders = obj.optJSONObject("behaviorHints")
+                            ?.optJSONObject("proxyHeaders")
+                            ?.optJSONObject("request")
+                        if (proxyHeaders != null) {
+                            val keys = proxyHeaders.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                val v = proxyHeaders.optString(k)
+                                if (v.isNotBlank()) headers[k] = v
+                            }
+                        }
+
+                        val subtitles = mutableListOf<String>()
+                        val subArr = obj.optJSONArray("subtitles") ?: JSONArray()
+                        for (s in 0 until subArr.length()) {
+                            val subUrl = subArr.optJSONObject(s)?.optString("url").orEmpty()
+                            if (subUrl.startsWith("http")) subtitles.add(subUrl)
+                        }
+
+                        add(
+                            StreamMatcher.buildScoredStream(
+                                id = "stremio_${addon.id}_${i}_${streamUrl.hashCode()}",
+                                rawTitle = combinedLabel.ifBlank { addon.name },
+                                url = streamUrl,
+                                engine = SourceEngine.STREMIO,
+                                sourceName = addon.name,
+                                matchScore = 90,
+                                headers = headers,
+                                subtitleUrls = subtitles,
+                                preferHindi = preferHindi,
+                                originalLanguage = originalLanguage
+                            )
+                        )
+                    }
+                }
+            }.getOrDefault(emptyList())
+
+            if (parsed.isNotEmpty()) return@withContext parsed
+        }
+        emptyList()
     }
 
     suspend fun fetchCatalogItems(

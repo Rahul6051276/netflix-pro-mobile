@@ -54,8 +54,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
-import coil.request.ImageRequest
 import com.example.R
+import com.example.ui.components.rememberCardImageRequest
 import com.example.data.model.EpisodeInfo
 import com.example.data.model.MediaItem
 import com.example.data.model.MediaType
@@ -108,12 +108,12 @@ fun DetailSheetScreen(
                         .height(280.dp)
                 ) {
                     AsyncImage(
-                        model = ImageRequest.Builder(LocalContext.current)
-                            .data(item.backdropUrl ?: item.posterUrl)
-                            .crossfade(true)
-                            .error(R.drawable.img_hero_fallback)
-                            .placeholder(R.drawable.img_hero_fallback)
-                            .build(),
+                        model = rememberCardImageRequest(
+                            data = item.backdropUrl ?: item.posterUrl,
+                            widthPx = 720,
+                            heightPx = 405,
+                            fallbackRes = R.drawable.img_hero_fallback
+                        ),
                         contentDescription = item.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -440,12 +440,12 @@ private fun EpisodeListRow(
                     .background(NetflixSurfaceVariant)
             ) {
                 AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
-                        .data(episode.stillUrl ?: fallbackBackdrop)
-                        .crossfade(true)
-                        .error(R.drawable.img_hero_fallback)
-                        .placeholder(R.drawable.img_hero_fallback)
-                        .build(),
+                    model = rememberCardImageRequest(
+                        data = episode.stillUrl ?: fallbackBackdrop,
+                        widthPx = 260,
+                        heightPx = 150,
+                        fallbackRes = R.drawable.img_hero_fallback
+                    ),
                     contentDescription = episode.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()

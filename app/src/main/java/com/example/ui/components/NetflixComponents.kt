@@ -68,10 +68,14 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import android.graphics.Bitmap
+import androidx.compose.runtime.remember
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
 import coil.request.ImageRequest
+import coil.size.Precision
 import com.example.R
 import com.example.data.model.CatalogTaxonomy
 import com.example.data.model.ContinueWatchingItem
@@ -92,6 +96,28 @@ import com.example.ui.viewmodel.MobileTab
 import kotlinx.coroutines.delay
 
 private val CardEdgeBorder = Color.White.copy(alpha = 0.08f)
+
+@Composable
+internal fun rememberCardImageRequest(
+    data: Any?,
+    widthPx: Int,
+    heightPx: Int,
+    fallbackRes: Int
+): ImageRequest {
+    val context = LocalContext.current
+    return remember(data, widthPx, heightPx, fallbackRes) {
+        ImageRequest.Builder(context)
+            .data(data)
+            .size(widthPx, heightPx)
+            .precision(Precision.INEXACT)
+            .bitmapConfig(Bitmap.Config.RGB_565)
+            .diskCachePolicy(CachePolicy.DISABLED)
+            .crossfade(160)
+            .error(fallbackRes)
+            .placeholder(fallbackRes)
+            .build()
+    }
+}
 
 @Composable
 fun NetflixTopHeader(
@@ -268,12 +294,12 @@ fun HeroBannerSlider(
                     .clickable { onInfoClick(item) }
             ) {
                 AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
-                        .data(item.backdropUrl ?: item.posterUrl)
-                        .crossfade(true)
-                        .error(R.drawable.img_hero_fallback)
-                        .placeholder(R.drawable.img_hero_fallback)
-                        .build(),
+                    model = rememberCardImageRequest(
+                        data = item.backdropUrl ?: item.posterUrl,
+                        widthPx = 780,
+                        heightPx = 540,
+                        fallbackRes = R.drawable.img_hero_fallback
+                    ),
                     contentDescription = item.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -545,12 +571,12 @@ fun CircularPreviewCard(
                     .background(NetflixSurfaceVariant)
             ) {
                 AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
-                        .data(item.posterUrl ?: item.backdropUrl)
-                        .crossfade(true)
-                        .error(R.drawable.img_poster_placeholder)
-                        .placeholder(R.drawable.img_poster_placeholder)
-                        .build(),
+                    model = rememberCardImageRequest(
+                        data = item.posterUrl ?: item.backdropUrl,
+                        widthPx = 220,
+                        heightPx = 220,
+                        fallbackRes = R.drawable.img_poster_placeholder
+                    ),
                     contentDescription = item.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -605,12 +631,12 @@ fun ContinueWatchingCard(
                 .height(192.dp)
         ) {
             AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
-                    .data(item.posterUrl ?: item.backdropUrl)
-                    .crossfade(true)
-                    .error(R.drawable.img_poster_placeholder)
-                    .placeholder(R.drawable.img_poster_placeholder)
-                    .build(),
+                model = rememberCardImageRequest(
+                    data = item.posterUrl ?: item.backdropUrl,
+                    widthPx = 280,
+                    heightPx = 380,
+                    fallbackRes = R.drawable.img_poster_placeholder
+                ),
                 contentDescription = item.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -746,12 +772,12 @@ fun NetflixPosterCard(
                 .border(0.6.dp, CardEdgeBorder, RoundedCornerShape(6.dp))
         ) {
             AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
-                    .data(item.posterUrl ?: item.backdropUrl)
-                    .crossfade(true)
-                    .error(R.drawable.img_poster_placeholder)
-                    .placeholder(R.drawable.img_poster_placeholder)
-                    .build(),
+                model = rememberCardImageRequest(
+                    data = item.posterUrl ?: item.backdropUrl,
+                    widthPx = 260,
+                    heightPx = 390,
+                    fallbackRes = R.drawable.img_poster_placeholder
+                ),
                 contentDescription = item.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -949,12 +975,12 @@ fun Top10RankedPosterCard(
                 .border(0.6.dp, CardEdgeBorder, RoundedCornerShape(6.dp))
         ) {
             AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
-                    .data(item.posterUrl ?: item.backdropUrl)
-                    .crossfade(true)
-                    .error(R.drawable.img_poster_placeholder)
-                    .placeholder(R.drawable.img_poster_placeholder)
-                    .build(),
+                model = rememberCardImageRequest(
+                    data = item.posterUrl ?: item.backdropUrl,
+                    widthPx = 240,
+                    heightPx = 360,
+                    fallbackRes = R.drawable.img_poster_placeholder
+                ),
                 contentDescription = "#$rank ${item.title}",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -999,12 +1025,12 @@ fun CinemaWideCard(
             .testTag("wide_card_${item.id}")
     ) {
         AsyncImage(
-            model = ImageRequest.Builder(LocalContext.current)
-                .data(item.backdropUrl ?: item.posterUrl)
-                .crossfade(true)
-                .error(R.drawable.img_hero_fallback)
-                .placeholder(R.drawable.img_hero_fallback)
-                .build(),
+            model = rememberCardImageRequest(
+                data = item.backdropUrl ?: item.posterUrl,
+                widthPx = 440,
+                heightPx = 260,
+                fallbackRes = R.drawable.img_hero_fallback
+            ),
             contentDescription = item.title,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize()

@@ -32,6 +32,13 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val PURGE_CATALOG_CACHE_CALLBACK = object : RoomDatabase.Callback() {
+            override fun onOpen(db: SupportSQLiteDatabase) {
+                super.onOpen(db)
+                runCatching { db.execSQL("DELETE FROM catalog_cache") }
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -40,6 +47,7 @@ abstract class AppDatabase : RoomDatabase() {
                     "netflix_pro_mobile.db"
                 )
                     .addMigrations(MIGRATION_1_2)
+                    .addCallback(PURGE_CATALOG_CACHE_CALLBACK)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }

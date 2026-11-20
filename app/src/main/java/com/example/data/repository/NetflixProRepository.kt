@@ -490,6 +490,36 @@ class NetflixProRepository(
         return tmdbClient.fetchSeasonEpisodes(tmdbId, seasonNumber)
     }
 
+    fun resolveStreamsProgressively(
+        mediaItem: MediaItem,
+        imdbId: String?,
+        episode: EpisodeInfo?
+    ): Flow<ProgressiveStreamEvent> = kotlinx.coroutines.flow.flow {
+        val prefs = settingsStore.currentPreferences()
+        val gist = if (prefs.gistEnabled) syncGistBundle(forceRefresh = false) else null
+        val savedSources = appDao.getEnabledSavedSources()
+
+        val resolvedImdb = imdbId?.takeIf { it.startsWith("tt") }
+            ?: mediaItem.imdbId?.takeIf { it.startsWith("tt") }
+            ?: if (mediaItem.tmdbId != null && TmdbConfig.isConfigured) {
+                emit(ProgressiveStreamEvent(statusMessage = "Fetching TMDB / IMDb metadata…"))
+                tmdbClient.fetchDetails(mediaItem).imdbId
+            } else {
+                null
+            }
+
+        streamResolver.resolveStreamsProgressively(
+            mediaItem = mediaItem,
+            imdbId = resolvedImdb,
+            episode = episode,
+            gistBundle = gist,
+            savedSources = savedSources,
+            preferHindi = prefs.preferHindiAudio
+        ).collect { event ->
+            emit(event)
+        }
+    }
+
     suspend fun resolveStreamsForPlayback(
         mediaItem: MediaItem,
         imdbId: String?,
@@ -500,7 +530,6 @@ class NetflixProRepository(
         val gist = if (prefs.gistEnabled) syncGistBundle(forceRefresh = false) else null
         val savedSources = appDao.getEnabledSavedSources()
 
-        // Ensure IMDb ID is fetched from TMDB if missing on a TMDB item
         val resolvedImdb = imdbId?.takeIf { it.startsWith("tt") }
             ?: mediaItem.imdbId?.takeIf { it.startsWith("tt") }
             ?: if (mediaItem.tmdbId != null && TmdbConfig.isConfigured) {
@@ -604,6 +633,7 @@ class NetflixProRepository(
 
     suspend fun setFilterDailySoaps(enabled: Boolean) {
         settingsStore.setFilterDailySoaps(enabled)
+        tmdbClient.clearMemoryCache()
         appDao.clearCatalogCache()
     }
 
@@ -625,5 +655,15 @@ class NetflixProRepository(
     suspend fun deleteSavedSource(id: Long) =
         appDao.deleteSavedSource(id)
 
-    suspend fun clearCatalogCache() = appDao.clearCatalogCache()
+    fun trimTransientMemory() {
+        tmdbClient.clearMemoryCache()
+        xtreamClient.clearMemoryCache()
+        stalkerClient.clearMemoryCache()
+    }
+
+    suspend fun clearCatalogCache() {
+        cachedGistBundle = null
+        trimTransientMemory()
+        appDao.clearCatalogCache()
+    }
 }

@@ -4,6 +4,7 @@ import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
@@ -94,7 +95,11 @@ private fun NetflixProMobileApp(
     var showLaunchIntro by rememberSaveable { mutableStateOf(true) }
     val watchlistIds = remember(watchlist) { watchlist.map { it.id }.toSet() }
     val suggestedSearchItems = remember(homeState.rows) {
-        homeState.rows.flatMap { it.items }.distinctBy { it.id }
+        homeState.rows.asSequence().flatMap { it.items.asSequence() }.distinctBy { it.id }.take(20).toList()
+    }
+
+    BackHandler(enabled = globalResolvingMessage != null) {
+        viewModel.cancelActiveResolution()
     }
 
     LaunchedEffect(globalSnackbar) {
@@ -261,7 +266,9 @@ private fun NetflixProMobileApp(
                 session = activeSession,
                 onClose = viewModel::closePlayer,
                 onSaveProgress = { pos, dur -> viewModel.saveProgress(activeSession, pos, dur) },
-                onNextEpisode = { viewModel.playNextEpisode(activeSession) }
+                onNextEpisode = { viewModel.playNextEpisode(activeSession) },
+                onRetry = viewModel::retryCurrentPlayback,
+                onOpenSettings = viewModel::openSettingsFromPlayer
             )
         }
 

@@ -1,7 +1,7 @@
 package com.example.data.remote
 
+import android.util.LruCache
 import com.example.data.local.AppDao
-import com.example.data.local.CatalogCacheEntity
 import com.example.data.model.EpisodeInfo
 import com.example.data.model.MediaDetails
 import com.example.data.model.MediaItem
@@ -18,10 +18,16 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 class TmdbClient(
-    private val appDao: AppDao,
+    @Suppress("UNUSED_PARAMETER") private val appDao: AppDao,
     private val httpClient: OkHttpClient = defaultHttpClient()
 ) {
-    private val cacheTtlMs = TimeUnit.HOURS.toMillis(6)
+    // Strictly bounded in-memory LRU cache (zero catalog JSON written to internal storage)
+    private val memoryCache = LruCache<String, Pair<Long, String>>(12)
+    private val cacheTtlMs = TimeUnit.MINUTES.toMillis(10)
+
+    fun clearMemoryCache() {
+        memoryCache.evictAll()
+    }
 
     private fun todayDateIso(): String {
         val cal = java.util.Calendar.getInstance()
@@ -362,18 +368,18 @@ class TmdbClient(
     ): String? {
         if (!TmdbConfig.isConfigured) return null
 
-        val cached = appDao.getCache(cacheKey)
+        val cached = memoryCache.get(cacheKey)
         val now = System.currentTimeMillis()
-        if (cached != null && (now - cached.cachedAtMs) < cacheTtlMs && cached.jsonPayload.isNotBlank()) {
-            return cached.jsonPayload
+        if (cached != null && (now - cached.first) < cacheTtlMs && cached.second.isNotBlank()) {
+            return cached.second
         }
 
         val fresh = executeGet(path, params)
         if (!fresh.isNullOrBlank()) {
-            appDao.putCache(CatalogCacheEntity(cacheKey, fresh, now))
+            memoryCache.put(cacheKey, now to fresh)
             return fresh
         }
-        return cached?.jsonPayload
+        return cached?.second
     }
 
     private suspend fun executeGet(
@@ -505,10 +511,9 @@ class TmdbClient(
     }
 
     companion object {
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .build()
+        fun defaultHttpClient(): OkHttpClient = NetworkClients.withTimeouts(
+            connectSeconds = 10,
+            readSeconds = 12
+        )
     }
 }

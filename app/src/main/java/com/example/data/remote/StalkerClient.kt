@@ -1,5 +1,6 @@
 package com.example.data.remote
 
+import android.util.LruCache
 import com.example.data.model.MediaItem
 import com.example.data.model.MediaType
 import com.example.data.model.ResolvedStream
@@ -23,11 +24,7 @@ import java.util.concurrent.TimeUnit
  * 5) `create_link` -> Playable Stream URL with full STB Headers
  */
 class StalkerClient(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 8, readSeconds = 12)
 ) {
     private data class StalkerSession(
         val endpointUrl: String,
@@ -44,10 +41,15 @@ class StalkerClient(
         val isSeriesItem: Boolean
     )
 
-    private val sessionCache = mutableMapOf<String, StalkerSession>()
-    private val categoryCache = mutableMapOf<String, Pair<Long, Map<String, String>>>()
+    private val sessionCache = LruCache<String, StalkerSession>(6)
+    private val categoryCache = LruCache<String, Pair<Long, Map<String, String>>>(6)
     private val sessionTtlMs = TimeUnit.MINUTES.toMillis(20)
-    private val categoryTtlMs = TimeUnit.MINUTES.toMillis(30)
+    private val categoryTtlMs = TimeUnit.MINUTES.toMillis(20)
+
+    fun clearMemoryCache() {
+        sessionCache.evictAll()
+        categoryCache.evictAll()
+    }
 
     suspend fun fetchCatalogItems(
         portal: StalkerPortalConfig,
@@ -111,7 +113,8 @@ class StalkerClient(
         portal: StalkerPortalConfig,
         cmd: String,
         title: String,
-        preferHindi: Boolean = true
+        preferHindi: Boolean = true,
+        originalLanguage: String = ""
     ): ResolvedStream? = withContext(Dispatchers.IO) {
         val session = authenticate(portal) ?: return@withContext null
         val streamUrl = createLink(session, portal, cmd) ?: return@withContext null
@@ -123,7 +126,8 @@ class StalkerClient(
             sourceName = portal.name,
             matchScore = 100,
             headers = buildPlaybackHeaders(portal, session.token),
-            preferHindi = preferHindi
+            preferHindi = preferHindi,
+            originalLanguage = originalLanguage
         )
     }
 
@@ -136,7 +140,8 @@ class StalkerClient(
         mediaType: MediaType,
         seasonNumber: Int? = null,
         episodeNumber: Int? = null,
-        preferHindi: Boolean = true
+        preferHindi: Boolean = true,
+        originalLanguage: String = ""
     ): List<ResolvedStream> = withContext(Dispatchers.IO) {
         val session = authenticate(portal) ?: return@withContext emptyList()
         val searchQueries = StreamMatcher.buildPortalSearchQueries(title, originalTitle)
@@ -265,7 +270,8 @@ class StalkerClient(
                     categoryName = candidate.categoryName,
                     matchScore = candidate.matchScore,
                     headers = playbackHeaders,
-                    preferHindi = preferHindi
+                    preferHindi = preferHindi,
+                    originalLanguage = originalLanguage
                 )
             )
         }
@@ -280,7 +286,7 @@ class StalkerClient(
     ): Map<String, String> {
         val key = "${portal.portalUrl}|${portal.macAddress}|$type"
         val now = System.currentTimeMillis()
-        categoryCache[key]?.let { (ts, map) -> if (now - ts < categoryTtlMs) return map }
+        categoryCache.get(key)?.let { (ts, map) -> if (now - ts < categoryTtlMs) return map }
 
         val raw = stalkerGet(
             session = session,
@@ -300,7 +306,7 @@ class StalkerClient(
             }
         }.getOrDefault(emptyMap())
 
-        if (map.isNotEmpty()) categoryCache[key] = now to map
+        if (map.isNotEmpty()) categoryCache.put(key, now to map)
         return map
     }
 
@@ -398,7 +404,7 @@ class StalkerClient(
     private fun authenticate(portal: StalkerPortalConfig): StalkerSession? {
         val cacheKey = "${portal.portalUrl}|${portal.macAddress}|${portal.deviceId}|${portal.serialNumber}"
         val now = System.currentTimeMillis()
-        sessionCache[cacheKey]?.let { cached ->
+        sessionCache.get(cacheKey)?.let { cached ->
             if (now - cached.createdAtMs < sessionTtlMs) return cached
         }
 
@@ -446,7 +452,7 @@ class StalkerClient(
                 appendDeviceIdentityParams(profileParams, portal)
 
                 stalkerGet(session = session, portal = portal, params = profileParams)
-                sessionCache[cacheKey] = session
+                sessionCache.put(cacheKey, session)
                 return session
             }
         }

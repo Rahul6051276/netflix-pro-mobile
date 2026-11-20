@@ -218,7 +218,11 @@ object StreamMatcher {
     }
 
     /**
-     * Evaluates Hindi / Hindi Dubbed / Dual / Multi priority across BOTH stream title and portal category name.
+     * Evaluates strict content-aware Hindi / Hindi Dubbed / Dual / Multi priority across BOTH
+     * stream title and portal category name:
+     * - Hindi (`hi`) content: prioritize Hindi streams first.
+     * - English/Hollywood (`en`) & South Indian (`te`, `ta`, `ml`, `kn`) content:
+     *   prioritize Hindi Dubbed first, then Hindi / Dual / Multi, keeping original/non-Hindi as fallback.
      */
     fun buildScoredStream(
         id: String,
@@ -230,7 +234,8 @@ object StreamMatcher {
         matchScore: Int = 85,
         headers: Map<String, String> = emptyMap(),
         subtitleUrls: List<String> = emptyList(),
-        preferHindi: Boolean = true
+        preferHindi: Boolean = true,
+        originalLanguage: String = ""
     ): ResolvedStream {
         val combinedMeta = "$rawTitle $categoryName $url $sourceName"
         val lower = combinedMeta.lowercase()
@@ -248,10 +253,14 @@ object StreamMatcher {
         val hasDualOrMulti = dualMultiRegex.containsMatchIn(combinedMeta)
         val isHindiPriority = hasHindiDubbed || hasHindi || hasDualOrMulti
 
+        val origLang = originalLanguage.trim().lowercase()
+        val isForeignOrSouth = origLang in setOf("en", "te", "ta", "ml", "kn")
+        val isHindiOriginal = origLang == "hi"
+
         val languageLabel = when {
             hasHindiDubbed -> "Hindi Dubbed"
             hasHindi && hasDualOrMulti -> "Hindi / Dual"
-            hasHindi -> "Hindi"
+            hasHindi -> if (isForeignOrSouth) "Hindi Dubbed" else "Hindi"
             hasDualOrMulti -> "Dual / Multi"
             englishRegex.containsMatchIn(combinedMeta) -> "English"
             else -> "Global"
@@ -259,11 +268,29 @@ object StreamMatcher {
 
         var score = matchScore * 4 // High weight for exact title/year/TMDB match
 
-        // Strict Hindi / Hindi Dubbed / Dual / Multi priority
+        // Strict content-aware Hindi / Hindi Dubbed / Dual / Multi priority
         if (preferHindi) {
-            if (hasHindiDubbed) score += 750
-            else if (hasHindi) score += 680
-            if (hasDualOrMulti) score += 480
+            score += when {
+                isForeignOrSouth -> when {
+                    hasHindiDubbed -> 920
+                    hasHindi && hasDualOrMulti -> 860
+                    hasHindi -> 800
+                    hasDualOrMulti -> 640
+                    else -> 0
+                }
+                isHindiOriginal -> when {
+                    hasHindi || hasHindiDubbed -> 880
+                    hasDualOrMulti -> 660
+                    else -> 0
+                }
+                else -> when {
+                    hasHindiDubbed -> 860
+                    hasHindi && hasDualOrMulti -> 820
+                    hasHindi -> 760
+                    hasDualOrMulti -> 580
+                    else -> 0
+                }
+            }
         }
 
         // Prioritize Stalker Portals & Xtream IPTV VOD/Series first, then Stremio

@@ -45,10 +45,13 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -57,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -96,6 +100,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.data.model.PlaybackSession
 import com.example.data.model.ResolvedStream
+import com.example.data.remote.NetworkClients
 import com.example.ui.theme.NetflixGold
 import com.example.ui.theme.NetflixMatchGreen
 import com.example.ui.theme.NetflixRed
@@ -103,8 +108,6 @@ import com.example.ui.theme.NetflixSurface
 import com.example.ui.theme.NetflixTextPrimary
 import com.example.ui.theme.NetflixTextSecondary
 import kotlinx.coroutines.delay
-import okhttp3.OkHttpClient
-import java.util.concurrent.TimeUnit
 
 private enum class AspectMode(val label: String, val resizeMode: Int) {
     FIT("Fit", AspectRatioFrameLayout.RESIZE_MODE_FIT),
@@ -118,15 +121,23 @@ fun MobileVideoPlayerScreen(
     session: PlaybackSession,
     onClose: () -> Unit,
     onSaveProgress: (positionMs: Long, durationMs: Long) -> Unit,
-    onNextEpisode: () -> Unit
+    onNextEpisode: () -> Unit,
+    onRetry: () -> Unit = {},
+    onOpenSettings: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val maxSystemVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
 
-    var activeStreamIndex by remember(session) { mutableIntStateOf(session.activeStreamIndex) }
-    val currentStream: ResolvedStream? = session.streams.getOrNull(activeStreamIndex)
+    val latestSession by rememberUpdatedState(session)
+    var activeStreamUrl by remember(session.sessionId) {
+        mutableStateOf(session.streams.getOrNull(session.activeStreamIndex)?.url)
+    }
+    var failedUrls by remember(session.sessionId) { mutableStateOf<Set<String>>(emptySet()) }
+    val currentStream: ResolvedStream? = remember(session.streams, activeStreamUrl) {
+        session.streams.firstOrNull { it.url == activeStreamUrl }
+    }
 
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
@@ -167,28 +178,21 @@ fun MobileVideoPlayerScreen(
     var hudValue by remember { mutableIntStateOf(0) }
     var loudnessEnhancer by remember { mutableStateOf<LoudnessEnhancer?>(null) }
 
-    // Shared OkHttp client for Media3 (supports redirects, proxies, custom stream headers)
-    val okHttpClient = remember {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
-    }
+    // Lightweight per-session OkHttp client so sockets & connections are cancelled immediately on exit
+    val okHttpClient = remember { NetworkClients.createPlayerHttpClient() }
+    val okHttpFactory = remember(okHttpClient) { OkHttpDataSource.Factory(okHttpClient) }
 
-    val okHttpFactory = remember { OkHttpDataSource.Factory(okHttpClient) }
-
-    // Build ExoPlayer with safe buffer limits
+    // Build ExoPlayer with tight low-RAM buffer ceiling (16 MB max buffer)
     val exoPlayer = remember {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                15_000, // minBufferMs
-                50_000, // maxBufferMs
-                2_500,  // bufferForPlaybackMs
-                5_000   // bufferForPlaybackAfterRebufferMs
+                10_000, // minBufferMs
+                24_000, // maxBufferMs
+                2_000,  // bufferForPlaybackMs
+                4_000   // bufferForPlaybackAfterRebufferMs
             )
-            .setPrioritizeTimeOverSizeThresholds(true)
+            .setTargetBufferBytes(16 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
         ExoPlayer.Builder(context)
@@ -199,7 +203,7 @@ fun MobileVideoPlayerScreen(
             }
     }
 
-    // Enter fullscreen landscape immersive mode & keep screen on; restore cleanly on dispose
+    // Enter fullscreen landscape immersive mode & keep screen on; release ALL player resources immediately on exit/back
     DisposableEffect(Unit) {
         val prevOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         activity?.let { act ->
@@ -212,9 +216,20 @@ fun MobileVideoPlayerScreen(
         }
         onDispose {
             onSaveProgress(exoPlayer.currentPosition, exoPlayer.duration.coerceAtLeast(0L))
-            runCatching { loudnessEnhancer?.release() }
+            runCatching {
+                loudnessEnhancer?.enabled = false
+                loudnessEnhancer?.release()
+            }
             loudnessEnhancer = null
-            exoPlayer.release()
+            runCatching {
+                exoPlayer.stop()
+                exoPlayer.clearMediaItems()
+                exoPlayer.release()
+            }
+            runCatching {
+                okHttpClient.dispatcher.cancelAll()
+                okHttpClient.connectionPool.evictAll()
+            }
             activity?.let { act ->
                 act.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val lp = act.window.attributes
@@ -227,8 +242,19 @@ fun MobileVideoPlayerScreen(
         }
     }
 
-    // Attach ExoPlayer Listeners (playback state, video size, HW/SW decoder, tracks, auto-fallback)
-    DisposableEffect(exoPlayer, session) {
+    // Auto-pick the highest-priority non-failed stream as soon as streams arrive progressively
+    LaunchedEffect(session.sessionId, session.streams, failedUrls) {
+        val currentUrl = activeStreamUrl
+        if (currentUrl == null || currentUrl in failedUrls) {
+            val nextCandidate = session.streams.firstOrNull { it.url !in failedUrls }
+            if (nextCandidate != null) {
+                activeStreamUrl = nextCandidate.url
+            }
+        }
+    }
+
+    // Attach ExoPlayer Listeners keyed ONLY on exoPlayer + sessionId so live stream arrivals don't reset listeners
+    DisposableEffect(exoPlayer, session.sessionId) {
         val playerListener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
@@ -266,10 +292,20 @@ fun MobileVideoPlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                val nextIndex = activeStreamIndex + 1
-                if (nextIndex < session.streams.size) {
-                    statusToast = "Source error — switching to backup stream (${nextIndex + 1}/${session.streams.size})…"
-                    activeStreamIndex = nextIndex
+                val failedUrl = activeStreamUrl
+                val updatedFailed = if (failedUrl != null) failedUrls + failedUrl else failedUrls
+                failedUrls = updatedFailed
+
+                val liveStreams = latestSession.streams
+                val nextBackup = liveStreams.firstOrNull { it.url !in updatedFailed }
+                if (nextBackup != null) {
+                    val backupPos = liveStreams.indexOfFirst { it.url == nextBackup.url } + 1
+                    statusToast = "Switching to backup source ($backupPos/${liveStreams.size}): ${nextBackup.sourceName}"
+                    activeStreamUrl = nextBackup.url
+                } else if (latestSession.isResolvingMore) {
+                    activeStreamUrl = null
+                    isBuffering = true
+                    statusToast = "Waiting for next working source…"
                 } else {
                     isBuffering = false
                     statusToast = "Playback error (${error.errorCodeName}). Open Sources to try another stream."
@@ -301,13 +337,14 @@ fun MobileVideoPlayerScreen(
         }
     }
 
-    // Load stream whenever activeStreamIndex changes
-    LaunchedEffect(activeStreamIndex, session) {
-        val stream = session.streams.getOrNull(activeStreamIndex) ?: return@LaunchedEffect
-        val resumePos = if (exoPlayer.currentPosition > 5_000L) exoPlayer.currentPosition else session.startPositionMs
+    // Load stream ONLY when activeStreamUrl changes (never disrupted when additional sources arrive!)
+    LaunchedEffect(activeStreamUrl, session.sessionId) {
+        val targetUrl = activeStreamUrl ?: return@LaunchedEffect
+        val stream = latestSession.streams.firstOrNull { it.url == targetUrl } ?: return@LaunchedEffect
+        val resumePos = if (exoPlayer.currentPosition > 5_000L) exoPlayer.currentPosition else latestSession.startPositionMs
         isBuffering = true
 
-        // Apply per-stream headers (Stalker MAC cookie/auth, Xtream UA, Stremio proxyHeaders)
+        // Apply per-stream headers (Stalker MAC/DeviceID cookie/auth, Xtream UA, Stremio proxyHeaders)
         val mergedHeaders = buildMap {
             put("User-Agent", "Mozilla/5.0 (Linux; Android 14) NetflixProPlayer/1.0")
             putAll(stream.headers)
@@ -512,8 +549,93 @@ fun MobileVideoPlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Buffering Indicator
-        if (isBuffering) {
+        // Buffering / Live Progressive Resolving / Empty State Overlay
+        if (currentStream == null && session.isResolvingMore) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.80f),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, NetflixRed.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .testTag("player_resolving_overlay")
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = NetflixRed,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(40.dp)
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = session.resolutionStatus.ifBlank { "Resolving Hindi & Dubbed streams…" },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color.White,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (session.totalSources > 0) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Sources checked: ${session.completedSources}/${session.totalSources}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NetflixTextSecondary
+                        )
+                    }
+                }
+            }
+        } else if (currentStream == null && !session.isResolvingMore) {
+            Surface(
+                color = NetflixSurface.copy(alpha = 0.95f),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, NetflixRed.copy(alpha = 0.65f)),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 32.dp)
+                    .testTag("player_no_streams_card")
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp)
+                ) {
+                    Text(
+                        text = "No Playable Stream Found",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = session.resolutionError
+                            ?: "No matching working source was found. Verify your Gist URL or individual Stalker/Xtream/Stremio sources.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NetflixTextSecondary
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = {
+                                failedUrls = emptySet()
+                                onRetry()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = NetflixRed),
+                            modifier = Modifier.testTag("player_retry_button")
+                        ) {
+                            Text("Retry", color = Color.White)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenSettings,
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.5f)),
+                            modifier = Modifier.testTag("player_open_settings_button")
+                        ) {
+                            Text("Sources & Settings", color = Color.White)
+                        }
+                    }
+                }
+            }
+        } else if (isBuffering) {
             CircularProgressIndicator(
                 color = NetflixRed,
                 strokeWidth = 3.dp,
@@ -665,7 +787,7 @@ fun MobileVideoPlayerScreen(
 
                     Spacer(modifier = Modifier.width(10.dp))
 
-                    // Sources (N) button -> opens right slide-out drawer
+                    // Sources (N) button -> opens live right slide-out drawer
                     Surface(
                         color = NetflixRed,
                         shape = RoundedCornerShape(8.dp),
@@ -677,12 +799,20 @@ fun MobileVideoPlayerScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Layers,
-                                contentDescription = "Available Streams",
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp)
-                            )
+                            if (session.isResolvingMore) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Layers,
+                                    contentDescription = "Available Streams",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = "Sources (${session.streams.size})",
@@ -854,7 +984,7 @@ fun MobileVideoPlayerScreen(
             }
         }
 
-        // Right Slide-Out Drawer: "Available Streams"
+        // Right Slide-Out Drawer: Live Progressive "Sources"
         AnimatedVisibility(
             visible = showStreamsDrawer,
             enter = slideInHorizontally(initialOffsetX = { it }),
@@ -863,11 +993,14 @@ fun MobileVideoPlayerScreen(
         ) {
             AvailableStreamsDrawer(
                 streams = session.streams,
-                activeIndex = activeStreamIndex,
-                onSelectStream = { selectedIdx ->
-                    activeStreamIndex = selectedIdx
+                activeStreamUrl = activeStreamUrl,
+                isResolvingMore = session.isResolvingMore,
+                resolutionStatus = session.resolutionStatus,
+                onSelectStream = { selectedStream ->
+                    failedUrls = failedUrls - selectedStream.url
+                    activeStreamUrl = selectedStream.url
                     showStreamsDrawer = false
-                    statusToast = "Switched to ${session.streams[selectedIdx].sourceName}"
+                    statusToast = "Switched to ${selectedStream.sourceName}"
                 },
                 onDismiss = { showStreamsDrawer = false }
             )

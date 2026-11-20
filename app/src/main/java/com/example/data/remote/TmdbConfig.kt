@@ -6,9 +6,9 @@ import com.example.data.model.MediaType
 
 object TmdbConfig {
     const val BASE_URL = "https://api.themoviedb.org/3"
-    const val IMAGE_BASE_POSTER = "https://image.tmdb.org/t/p/w500"
+    const val IMAGE_BASE_POSTER = "https://image.tmdb.org/t/p/w342"
     const val IMAGE_BASE_BACKDROP = "https://image.tmdb.org/t/p/w780"
-    const val IMAGE_BASE_STILL = "https://image.tmdb.org/t/p/w500"
+    const val IMAGE_BASE_STILL = "https://image.tmdb.org/t/p/w300"
 
     /**
      * Reads TMDB_API_KEY injected via Secrets Gradle Plugin (.env) or GitHub Actions CI env var.

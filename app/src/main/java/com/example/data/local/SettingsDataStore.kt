@@ -26,7 +26,7 @@ class SettingsDataStore(private val context: Context) {
 
     val preferencesFlow: Flow<AppPreferences> = context.netflixProDataStore.data.map { prefs ->
         AppPreferences(
-            gistUrl = prefs[KEY_GIST_URL]?.takeIf { it.isNotBlank() } ?: DEFAULT_GIST_URL,
+            gistUrl = normalizeGistUrl(prefs[KEY_GIST_URL]),
             gistEnabled = prefs[KEY_GIST_ENABLED] ?: true,
             filterDailySoaps = prefs[KEY_FILTER_SOAPS] ?: true,
             preferHindiAudio = prefs[KEY_PREFER_HINDI] ?: true
@@ -36,7 +36,7 @@ class SettingsDataStore(private val context: Context) {
     suspend fun currentPreferences(): AppPreferences = preferencesFlow.first()
 
     suspend fun saveGistUrl(url: String) {
-        val cleaned = url.trim().ifBlank { DEFAULT_GIST_URL }
+        val cleaned = normalizeGistUrl(url)
         context.netflixProDataStore.edit { prefs ->
             prefs[KEY_GIST_URL] = cleaned
         }
@@ -69,6 +69,33 @@ class SettingsDataStore(private val context: Context) {
     companion object {
         const val DEFAULT_GIST_URL =
             "https://gist.githubusercontent.com/Rahul6051276/239654d65b2124bffd0ea21b5251dc02/raw/providers.json"
+
+        private const val DEFAULT_GIST_BASE =
+            "https://gist.githubusercontent.com/Rahul6051276/239654d65b2124bffd0ea21b5251dc02"
+        private const val DEFAULT_GIST_WEB =
+            "https://gist.github.com/Rahul6051276/239654d65b2124bffd0ea21b5251dc02"
+
+        /**
+         * Trims whitespace/accidental line breaks without ever stripping `/raw/providers.json`.
+         * Automatically repairs truncated copies of the default Gist URL back to the full raw URL.
+         */
+        fun normalizeGistUrl(raw: String?): String {
+            val cleaned = raw
+                .orEmpty()
+                .replace("\r", "")
+                .replace("\n", "")
+                .trim()
+            if (cleaned.isBlank()) return DEFAULT_GIST_URL
+
+            val withoutTrailingSlash = cleaned.trimEnd('/')
+            return when {
+                withoutTrailingSlash.equals(DEFAULT_GIST_BASE, ignoreCase = true) ||
+                    withoutTrailingSlash.equals("$DEFAULT_GIST_BASE/raw", ignoreCase = true) ||
+                    withoutTrailingSlash.equals(DEFAULT_GIST_WEB, ignoreCase = true) ||
+                    withoutTrailingSlash.equals("$DEFAULT_GIST_WEB/raw", ignoreCase = true) -> DEFAULT_GIST_URL
+                else -> cleaned
+            }
+        }
 
         private val KEY_GIST_URL = stringPreferencesKey("gist_url")
         private val KEY_GIST_ENABLED = booleanPreferencesKey("gist_enabled")
