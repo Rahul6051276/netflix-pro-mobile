@@ -26,12 +26,13 @@ import kotlin.math.abs
 
 /**
  * High-reliability, Low-RAM Streaming Xtream Codes IPTV engine.
- * - Handles real-world Xtream / XUI.one / XtreamUI panels (including http://livebox.pro) with
- *   clean URL normalization, User-Agent fallback retry, UTF-8 BOM handling, and BOTH JSONArray
+ * Works purely from user/Gist configured source settings (never hardcoding credentials):
+ * - Clean URL normalization, User-Agent fallback retry, UTF-8 BOM handling, and BOTH JSONArray
  *   and PHP associative JSONObject streaming pull-parsing in O(1) RAM.
- * - Calls `get_vod_streams`, `get_vod_info`, `get_series`, and `get_series_info` properly.
- * - Builds valid `{baseUrl}/movie/{username}/{password}/{streamId}.{ext}` and
- *   `{baseUrl}/series/{username}/{password}/{streamId}.{ext}` playback URLs.
+ * - Reads both `category_id` and XUI.one multi-category `category_ids` arrays so Hindi/Dubbed
+ *   category tags are never missed.
+ * - Calls `get_vod_streams`, `get_vod_info`, `get_series`, and `get_series_info`, validating
+ *   stream IDs and container extensions cleanly before building `/movie/...` and `/series/...` URLs.
  */
 class XtreamClient(
     private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 10, readSeconds = 30)
@@ -39,6 +40,9 @@ class XtreamClient(
     private val vodCatCache = LruCache<String, Pair<Long, Map<String, String>>>(6)
     private val seriesCatCache = LruCache<String, Pair<Long, Map<String, String>>>(6)
     private val categoryTtlMs = TimeUnit.MINUTES.toMillis(15)
+
+    private val validExtensionRegex = Regex("^[a-zA-Z0-9]{2,5}$")
+    private val explicitSeasonInNameRegex = Regex("\\b(?:season|s)\\s*0?(\\d{1,2})\\b", RegexOption.IGNORE_CASE)
 
     fun clearMemoryCache() {
         vodCatCache.evictAll()
@@ -50,19 +54,20 @@ class XtreamClient(
         limitPerType: Int = 18
     ): List<MediaItem> = withContext(Dispatchers.IO) {
         val normalizedAccount = account.copy(baseUrl = normalizeBaseUrl(account.baseUrl))
+        if (normalizedAccount.baseUrl.isBlank()) return@withContext emptyList()
         val results = mutableListOf<MediaItem>()
 
         // Stream VOD items and stop reading the HTTP stream as soon as limitPerType is reached
         var vodCount = 0
         streamPlayerApiArray(normalizedAccount, "get_vod_streams") { fields ->
             if (vodCount >= limitPerType) return@streamPlayerApiArray false
-            val streamId = fields["stream_id"].orEmpty().ifBlank { fields["id"].orEmpty() }
+            val streamId = validateStreamId(fields["stream_id"], fields["id"], fields["vod_id"])
             val name = fields["name"].orEmpty().ifBlank { fields["title"].orEmpty() }.trim()
-            if (name.isBlank() || streamId.isBlank() || streamId == "0") return@streamPlayerApiArray true
+            if (name.isBlank() || streamId.isBlank()) return@streamPlayerApiArray true
 
-            val ext = fields["container_extension"].orEmpty().ifBlank { "mp4" }
+            val ext = sanitizeExtension(fields["container_extension"])
             val poster = fields["stream_icon"]?.takeIf { it.startsWith("http") }
-            val directUrl = fields["direct_source"]?.takeIf { it.startsWith("http") }
+            val directUrl = sanitizeDirectUrl(fields["direct_source"])
                 ?: buildMovieStreamUrl(normalizedAccount, streamId, ext)
             results.add(
                 MediaItem(
@@ -94,9 +99,9 @@ class XtreamClient(
         var seriesCount = 0
         streamPlayerApiArray(normalizedAccount, "get_series") { fields ->
             if (seriesCount >= limitPerType) return@streamPlayerApiArray false
-            val seriesId = fields["series_id"].orEmpty().ifBlank { fields["id"].orEmpty() }
+            val seriesId = validateStreamId(fields["series_id"], fields["id"])
             val name = fields["name"].orEmpty().ifBlank { fields["title"].orEmpty() }.trim()
-            if (name.isBlank() || seriesId.isBlank() || seriesId == "0") return@streamPlayerApiArray true
+            if (name.isBlank() || seriesId.isBlank()) return@streamPlayerApiArray true
 
             val poster = fields["cover"]?.takeIf { it.startsWith("http") }
             results.add(
@@ -177,6 +182,8 @@ class XtreamClient(
         originalLanguage: String = ""
     ): List<ResolvedStream> = withContext(Dispatchers.IO) {
         val normalizedAccount = account.copy(baseUrl = normalizeBaseUrl(account.baseUrl))
+        if (normalizedAccount.baseUrl.isBlank()) return@withContext emptyList()
+
         val categories = fetchCategoryMap(normalizedAccount, isSeries = false)
         val rawCandidates = mutableListOf<VodCandidate>()
 
@@ -201,19 +208,16 @@ class XtreamClient(
             )
             if (matchScore < 72) return true
 
-            val streamId = fields["stream_id"].orEmpty()
-                .ifBlank { fields["id"].orEmpty() }
-                .ifBlank { fields["vod_id"].orEmpty() }
-            if (streamId.isBlank() || streamId == "0") return true
+            val streamId = validateStreamId(fields["stream_id"], fields["id"], fields["vod_id"])
+            if (streamId.isBlank()) return true
 
             val ext = fields["container_extension"].orEmpty().trim()
-            val directSrc = fields["direct_source"].orEmpty().trim()
-            val catId = fields["category_id"].orEmpty()
-            val catName = categories[catId]?.ifBlank { fallbackCategoryName } ?: fallbackCategoryName
+            val directSrc = sanitizeDirectUrl(fields["direct_source"]).orEmpty()
+            val catName = resolveCategoryNames(fields, categories, fallbackCategoryName)
 
             val probe = "$rawName $catName".lowercase()
-            val hindiHint = probe.contains("hindi") || probe.contains("hin") || probe.contains("dub") ||
-                probe.contains("dual") || probe.contains("multi") || probe.contains("bolly") || probe.contains("indian")
+            val hindiHint = probe.contains("hindi") || probe.contains("hin") ||
+                probe.contains("bolly") || probe.contains("dual") || probe.contains("multi")
 
             rawCandidates.add(
                 VodCandidate(
@@ -226,12 +230,12 @@ class XtreamClient(
                     isHindiHint = hindiHint
                 )
             )
-            if (rawCandidates.size > 20) {
+            if (rawCandidates.size > 24) {
                 rawCandidates.sortWith(
                     compareByDescending<VodCandidate> { if (preferHindi) it.isHindiHint else false }
                         .thenByDescending { it.matchScore }
                 )
-                while (rawCandidates.size > 10) rawCandidates.removeAt(rawCandidates.lastIndex)
+                while (rawCandidates.size > 12) rawCandidates.removeAt(rawCandidates.lastIndex)
             }
             return true
         }
@@ -241,11 +245,15 @@ class XtreamClient(
             processVodFields(fields, "")
         }
 
-        // 2. Fallback: if server restricts unfiltered get_vod_streams (returns 0), scan categories (Hindi/Dubbed first)
-        if (globalScanned == 0 && categories.isNotEmpty()) {
+        // 2. Category fallback: if server restricts or truncates unfiltered get_vod_streams, scan categories
+        val shouldScanCategories = categories.isNotEmpty() && (
+            globalScanned == 0 || (globalScanned in 1..400 && rawCandidates.isEmpty() && categories.size > 1)
+            )
+        if (shouldScanCategories) {
             val orderedCategories = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false)
+            val maxCategoriesToScan = if (globalScanned == 0) orderedCategories.size else minOf(orderedCategories.size, 14)
             val deadlineMs = System.currentTimeMillis() + 20_000L
-            for ((catId, catName) in orderedCategories) {
+            for ((catId, catName) in orderedCategories.take(maxCategoriesToScan)) {
                 if (System.currentTimeMillis() > deadlineMs && rawCandidates.isNotEmpty()) break
                 streamPlayerApiArray(
                     account = normalizedAccount,
@@ -268,11 +276,11 @@ class XtreamClient(
         val resolved = mutableListOf<ResolvedStream>()
         val targetYearNum = year.take(4).toIntOrNull()
 
-        // 3. Enrich & verify top VOD matches via `get_vod_info` to confirm container_extension, TMDB ID, audio metadata & direct_source
+        // 3. Validate & enrich top VOD matches via `get_vod_info` to confirm stream_id, container_extension,
+        //    TMDB ID, release year, audio track tags, and optional direct_source
         for ((index, cand) in topCandidates.withIndex()) {
             val info = if (index < 4) fetchVodInfo(normalizedAccount, cand.streamId) else null
 
-            // Cross-check TMDB ID / release year returned by get_vod_info to avoid false positives
             var effectiveMatchScore = cand.matchScore
             if (info != null) {
                 if (tmdbId != null && info.tmdbId != null && tmdbId > 0 && info.tmdbId > 0) {
@@ -290,12 +298,10 @@ class XtreamClient(
                 }
             }
 
-            val finalStreamId = info?.streamId?.ifBlank { cand.streamId } ?: cand.streamId
-            val finalExt = info?.extension?.ifBlank { cand.extension }
-                ?.ifBlank { "mp4" }
-                ?: cand.extension.ifBlank { "mp4" }
-            val explicitDirect = info?.directSource?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
-                ?: cand.directSource.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            val finalStreamId = validateStreamId(info?.streamId, cand.streamId)
+            if (finalStreamId.isBlank()) continue
+            val finalExt = sanitizeExtension(info?.extension?.ifBlank { cand.extension } ?: cand.extension)
+            val explicitDirect = sanitizeDirectUrl(info?.directSource) ?: sanitizeDirectUrl(cand.directSource)
             val streamUrl = explicitDirect ?: buildMovieStreamUrl(normalizedAccount, finalStreamId, finalExt)
 
             resolved.add(
@@ -336,6 +342,8 @@ class XtreamClient(
         originalLanguage: String = ""
     ): List<ResolvedStream> = withContext(Dispatchers.IO) {
         val normalizedAccount = account.copy(baseUrl = normalizeBaseUrl(account.baseUrl))
+        if (normalizedAccount.baseUrl.isBlank()) return@withContext emptyList()
+
         val categories = fetchCategoryMap(normalizedAccount, isSeries = true)
 
         data class MatchedSeries(
@@ -369,13 +377,13 @@ class XtreamClient(
             )
             if (score < 72) return true
 
-            val sid = fields["series_id"].orEmpty().ifBlank { fields["id"].orEmpty() }
-            if (sid.isBlank() || sid == "0") return true
+            val sid = validateStreamId(fields["series_id"], fields["id"])
+            if (sid.isBlank()) return true
 
-            val catName = categories[fields["category_id"]]?.ifBlank { fallbackCategoryName } ?: fallbackCategoryName
+            val catName = resolveCategoryNames(fields, categories, fallbackCategoryName)
             val probe = "$rawName $catName".lowercase()
-            val hindiHint = probe.contains("hindi") || probe.contains("hin") || probe.contains("dub") ||
-                probe.contains("dual") || probe.contains("multi") || probe.contains("indian")
+            val hindiHint = probe.contains("hindi") || probe.contains("hin") ||
+                probe.contains("bolly") || probe.contains("dual") || probe.contains("multi")
 
             matched.add(MatchedSeries(sid, rawName, catName, score, hindiHint))
             if (matched.size > 16) {
@@ -393,11 +401,15 @@ class XtreamClient(
             processSeriesFields(fields, "")
         }
 
-        // 2. Fallback: if server restricts unfiltered get_series, scan categories (Hindi/Indian/OTT first)
-        if (globalScanned == 0 && categories.isNotEmpty()) {
+        // 2. Category fallback: if server restricts or truncates unfiltered get_series, scan categories
+        val shouldScanCategories = categories.isNotEmpty() && (
+            globalScanned == 0 || (globalScanned in 1..400 && matched.isEmpty() && categories.size > 1)
+            )
+        if (shouldScanCategories) {
             val orderedCategories = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = true)
+            val maxCategoriesToScan = if (globalScanned == 0) orderedCategories.size else minOf(orderedCategories.size, 14)
             val deadlineMs = System.currentTimeMillis() + 20_000L
-            for ((catId, catName) in orderedCategories) {
+            for ((catId, catName) in orderedCategories.take(maxCategoriesToScan)) {
                 if (System.currentTimeMillis() > deadlineMs && matched.isNotEmpty()) break
                 streamPlayerApiArray(
                     account = normalizedAccount,
@@ -440,10 +452,18 @@ class XtreamClient(
                 continue
             }
 
+            // Look up requested season & episode; also handle panels that split each season into its own series entry
+            val pinnedSeason = explicitSeasonInNameRegex.find(s.rawName)?.groupValues?.getOrNull(1)?.toIntOrNull()
             val ep = parsed.episodesBySeason[seasonNumber]?.firstOrNull { it.episodeNumber == episodeNumber }
                 ?: parsed.episodesBySeason.values.flatten().firstOrNull {
                     it.seasonNumber == seasonNumber && it.episodeNumber == episodeNumber
                 }
+                ?: if (pinnedSeason == seasonNumber && parsed.episodesBySeason.size == 1) {
+                    parsed.episodesBySeason.values.firstOrNull()?.firstOrNull { it.episodeNumber == episodeNumber }
+                } else {
+                    null
+                }
+
             val url = ep?.directStreamUrl
             if (!url.isNullOrBlank()) {
                 resolved.add(
@@ -472,6 +492,26 @@ class XtreamClient(
             )
     }
 
+    private fun resolveCategoryNames(
+        fields: Map<String, String>,
+        categories: Map<String, String>,
+        fallbackCategoryName: String
+    ): String {
+        val ids = buildList {
+            fields["category_id"]?.trim()?.takeIf { it.isNotBlank() && it != "0" }?.let { add(it) }
+            fields["category_ids"]?.split(",")?.forEach { raw ->
+                val cleaned = raw.trim()
+                if (cleaned.isNotBlank() && cleaned != "0") add(cleaned)
+            }
+        }.distinct()
+
+        val resolvedNames = ids.mapNotNull { categories[it]?.takeIf { n -> n.isNotBlank() } }.distinct()
+        return when {
+            resolvedNames.isNotEmpty() -> resolvedNames.take(2).joinToString(" / ")
+            else -> fallbackCategoryName
+        }
+    }
+
     private fun fetchVodInfo(account: XtreamAccountConfig, streamId: String): VodInfoDetails? {
         val raw = callPlayerApi(account, "get_vod_info", mapOf("vod_id" to streamId)) ?: return null
         return runCatching {
@@ -496,7 +536,6 @@ class XtreamClient(
             val extraAudio = listOfNotNull(
                 info?.optString("name")?.takeIf { it.isNotBlank() },
                 info?.optString("o_name")?.takeIf { it.isNotBlank() },
-                info?.optString("country")?.takeIf { it.isNotBlank() },
                 audioTags?.optString("language")?.takeIf { it.isNotBlank() },
                 audioTags?.optString("title")?.takeIf { it.isNotBlank() },
                 movieData?.optString("name")?.takeIf { it.isNotBlank() }
@@ -538,16 +577,15 @@ class XtreamClient(
         fun parseEpisodeArray(seasonFallback: Int, epArr: JSONArray) {
             for (i in 0 until epArr.length()) {
                 val ep = epArr.optJSONObject(i) ?: continue
-                val epId = ep.optString("id").ifBlank { ep.optString("stream_id") }.trim()
-                if (epId.isBlank() || epId == "0") continue
-                val epSeason = ep.optString("season").toIntOrNull() ?: seasonFallback
+                val epId = validateStreamId(ep.optString("id"), ep.optString("stream_id"))
+                if (epId.isBlank()) continue
+                val epSeason = ep.optString("season").trim().toIntOrNull() ?: seasonFallback
                 val epNum = ep.optString("episode_num").trim().toIntOrNull()
                     ?: ep.optInt("episode_num", i + 1)
-                val ext = ep.optString("container_extension", "mp4").trim().ifBlank { "mp4" }
-                val directSrc = ep.optString("direct_source").trim()
+                val ext = sanitizeExtension(ep.optString("container_extension"))
+                val directSrc = sanitizeDirectUrl(ep.optString("direct_source"))
                 val info = ep.optJSONObject("info")
-                val playUrl = directSrc.takeIf { it.startsWith("http://") || it.startsWith("https://") }
-                    ?: buildSeriesStreamUrl(account, epId, ext)
+                val playUrl = directSrc ?: buildSeriesStreamUrl(account, epId, ext)
 
                 val bucket = episodesMap.getOrPut(epSeason) { mutableListOf() }
                 bucket.add(
@@ -617,13 +655,14 @@ class XtreamClient(
             val l = catName.lowercase()
             var weight = 0
             if (preferHindi) {
-                if (l.contains("hindi") || l.contains("bollywood") || l.contains("dub")) weight += 6
-                if (l.contains("indian") || l.contains("india") || l.contains("dual") || l.contains("multi")) weight += 4
+                if (l.contains("hindi") || l.contains("bollywood") || l.contains("hin")) weight += 7
+                if (l.contains("dual") || l.contains("multi")) weight += 5
+                if (l.contains("indian") || l.contains("india")) weight += 3
             }
             when (lang) {
                 "hi" -> if (l.contains("bollywood") || l.contains("hindi")) weight += 5
-                "te", "ta", "ml", "kn" -> if (l.contains("south") || l.contains("dub") || l.contains("tamil") || l.contains("telugu")) weight += 5
-                "en" -> if (l.contains("hollywood") || l.contains("english") || l.contains("4k") || l.contains("dub")) weight += 4
+                "te", "ta", "ml", "kn" -> if (l.contains("south") || l.contains("hindi dub") || l.contains("tamil") || l.contains("telugu")) weight += 5
+                "en" -> if (l.contains("hollywood") || l.contains("english") || l.contains("4k") || l.contains("hindi dub")) weight += 4
             }
             if (isSeries && (l.contains("web") || l.contains("netflix") || l.contains("prime") || l.contains("hotstar"))) {
                 weight += 3
@@ -676,7 +715,8 @@ class XtreamClient(
      * Pull-parses an Xtream player_api.php JSON response one object at a time directly from the
      * network InputStream using JsonReader, keeping peak RAM constant (~16 KB) regardless of
      * whether the provider returns 500 or 60,000 items.
-     * Supports UTF-8 BOM, standard JSONArray (`[{...}]`), and PHP associative JSONObject (`{"0": {...}}`).
+     * Supports UTF-8 BOM, standard JSONArray (`[{...}]`), PHP associative JSONObject (`{"0": {...}}`),
+     * and XUI.one `category_ids` arrays.
      */
     private fun streamPlayerApiArray(
         account: XtreamAccountConfig,
@@ -688,7 +728,7 @@ class XtreamClient(
             "stream_id", "id", "vod_id", "series_id",
             "name", "title", "o_name",
             "container_extension", "direct_source",
-            "stream_icon", "cover", "category_id",
+            "stream_icon", "cover", "category_id", "category_ids",
             "tmdb", "tmdb_id", "year", "releaseDate", "release_date",
             "rating", "plot"
         )
@@ -705,6 +745,25 @@ class XtreamClient(
                         JsonToken.NUMBER -> reusableMap[key] = reader.nextString()
                         JsonToken.BOOLEAN -> reusableMap[key] = reader.nextBoolean().toString()
                         JsonToken.NULL -> reader.nextNull()
+                        JsonToken.BEGIN_ARRAY -> {
+                            if (key == "category_ids") {
+                                val catBuilder = StringBuilder()
+                                reader.beginArray()
+                                while (reader.hasNext()) {
+                                    when (reader.peek()) {
+                                        JsonToken.STRING, JsonToken.NUMBER -> {
+                                            if (catBuilder.isNotEmpty()) catBuilder.append(',')
+                                            catBuilder.append(reader.nextString())
+                                        }
+                                        else -> reader.skipValue()
+                                    }
+                                }
+                                reader.endArray()
+                                if (catBuilder.isNotEmpty()) reusableMap[key] = catBuilder.toString()
+                            } else {
+                                reader.skipValue()
+                            }
+                        }
                         else -> reader.skipValue()
                     }
                 } else {
@@ -733,7 +792,6 @@ class XtreamClient(
             executePlayerApiWithFallback(account, action, extraParams)?.use { resp ->
                 val body = resp.body ?: return 0
                 val buffered = BufferedReader(InputStreamReader(body.byteStream(), StandardCharsets.UTF_8), 16_384)
-                // Skip optional UTF-8 BOM
                 buffered.mark(2)
                 val firstChar = buffered.read()
                 if (firstChar == -1) return 0
@@ -747,8 +805,6 @@ class XtreamClient(
                             consumeArray(reader, reusableMap)
                         }
                         JsonToken.BEGIN_OBJECT -> {
-                            // PHP json_encode on filtered associative arrays yields {"12": {...}, "45": {...}}
-                            // or wrapper objects like {"vod_streams": [...]}
                             reader.beginObject()
                             while (reader.hasNext()) {
                                 reader.nextName()
@@ -834,37 +890,66 @@ class XtreamClient(
         }
     }.getOrNull()
 
+    private fun validateStreamId(vararg candidates: String?): String {
+        for (raw in candidates) {
+            val cleaned = raw?.trim().orEmpty()
+            if (cleaned.isNotBlank() &&
+                cleaned != "0" &&
+                !cleaned.equals("null", ignoreCase = true)
+            ) {
+                return cleaned
+            }
+        }
+        return ""
+    }
+
+    private fun sanitizeExtension(raw: String?): String {
+        val cleaned = raw.orEmpty().trim().trimStart('.').lowercase()
+        if (cleaned.isBlank() || cleaned == "null" || cleaned == "none") return "mp4"
+        return if (validExtensionRegex.matches(cleaned)) cleaned else "mp4"
+    }
+
+    private fun sanitizeDirectUrl(raw: String?): String? {
+        val cleaned = raw.orEmpty().trim()
+        return cleaned.takeIf {
+            (it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)) &&
+                !it.equals("null", ignoreCase = true)
+        }
+    }
+
     fun buildMovieStreamUrl(account: XtreamAccountConfig, streamId: String, extension: String): String {
         val cleanBase = normalizeBaseUrl(account.baseUrl)
-        val cleanExt = extension.trim().trimStart('.').ifBlank { "mp4" }
+        val cleanId = streamId.trim()
+        val cleanExt = sanitizeExtension(extension)
         val baseHttp = cleanBase.toHttpUrlOrNull()
         return if (baseHttp != null) {
             baseHttp.newBuilder()
                 .addPathSegment("movie")
                 .addPathSegment(account.username.trim())
                 .addPathSegment(account.password.trim())
-                .addPathSegment("${streamId.trim()}.$cleanExt")
+                .addPathSegment("$cleanId.$cleanExt")
                 .build()
                 .toString()
         } else {
-            "$cleanBase/movie/${account.username.trim()}/${account.password.trim()}/${streamId.trim()}.$cleanExt"
+            "$cleanBase/movie/${account.username.trim()}/${account.password.trim()}/$cleanId.$cleanExt"
         }
     }
 
     fun buildSeriesStreamUrl(account: XtreamAccountConfig, episodeId: String, extension: String): String {
         val cleanBase = normalizeBaseUrl(account.baseUrl)
-        val cleanExt = extension.trim().trimStart('.').ifBlank { "mp4" }
+        val cleanId = episodeId.trim()
+        val cleanExt = sanitizeExtension(extension)
         val baseHttp = cleanBase.toHttpUrlOrNull()
         return if (baseHttp != null) {
             baseHttp.newBuilder()
                 .addPathSegment("series")
                 .addPathSegment(account.username.trim())
                 .addPathSegment(account.password.trim())
-                .addPathSegment("${episodeId.trim()}.$cleanExt")
+                .addPathSegment("$cleanId.$cleanExt")
                 .build()
                 .toString()
         } else {
-            "$cleanBase/series/${account.username.trim()}/${account.password.trim()}/${episodeId.trim()}.$cleanExt"
+            "$cleanBase/series/${account.username.trim()}/${account.password.trim()}/$cleanId.$cleanExt"
         }
     }
 
@@ -874,9 +959,8 @@ class XtreamClient(
             "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 
         /**
-         * Normalizes any Xtream server input (`livebox.pro`, `http://livebox.pro/`,
-         * `http://livebox.pro/player_api.php?...`, `http://livebox.pro/get.php?...`)
-         * into a clean `{scheme}://{host}[:port][optional_subpath]` with no trailing slash.
+         * Normalizes any configured Xtream server URL (trimming trailing slashes and endpoint
+         * suffixes like `/player_api.php`, `/get.php`, `/panel_api.php`, `/xmltv.php`, `/c`).
          */
         fun normalizeBaseUrl(raw: String): String {
             var trimmed = raw.trim()
@@ -886,7 +970,6 @@ class XtreamClient(
             ) {
                 trimmed = "http://$trimmed"
             }
-            // Strip query string / fragment if user pasted a full player_api.php or get.php link
             trimmed = trimmed.substringBefore("?").substringBefore("#").trimEnd('/')
 
             val knownSuffixes = listOf(

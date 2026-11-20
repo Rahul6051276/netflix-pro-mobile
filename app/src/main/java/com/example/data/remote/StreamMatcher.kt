@@ -2,19 +2,20 @@ package com.example.data.remote
 
 import com.example.data.model.ResolvedStream
 import com.example.data.model.SourceEngine
+import java.text.Normalizer
 import kotlin.math.abs
 
 /**
  * High-accuracy title + release year + TMDB ID normalization & fuzzy/alias matcher
  * for Xtream IPTV, Stalker Portal VOD/Series, and Stremio streams, with strict
- * content-aware Hindi & Hindi Dubbed prioritization.
+ * content-aware Hindi & Hindi Dubbed prioritization and zero false "Hindi Dubbed" badges.
  */
 object StreamMatcher {
 
-    // Strips common IPTV/VOD prefixes like "IN - ", "IN-HI - ", "HI | ", "HIN: ", "S.I. - ", "[4K]", "BOLLYWOOD - "
+    // Strips common IPTV/VOD prefixes with separators: "IN - ", "IN-HI - ", "HI | ", "HIN: ", "S.I. - ", "[4K]", "BOLLYWOOD - "
     private val leadingProviderPrefixRegex = Regex(
         "^\\s*(?:" +
-            "\\[[A-Za-z0-9\\s+._/&|-]{1,24}]\\s*|" +
+            "\\[[A-Za-z0-9\\s+._/&|-]{1,28}]\\s*|" +
             "(?:[A-Z]{2,4}(?:[-/][A-Z]{2,4})?|" +
             "IN|IND|HI|HIN|EN|ENG|US|UK|AU|CA|PK|S\\.I\\.?|SI|SOUTH|NORTH|DESI|" +
             "4K|UHD|FHD|HD|SD|CAM|TS|HDR|VIP|TOP|NEW|HOT|LATEST|TRENDING|PREMIERE|" +
@@ -27,22 +28,33 @@ object StreamMatcher {
         RegexOption.IGNORE_CASE
     )
 
+    // Strips unmistakable leading tags followed only by spaces (e.g., "4K Fighter", "HIN Kalki", "NF Heeramandi")
+    private val leadingSpaceTagRegex = Regex(
+        "^\\s*(?:4K|UHD|FHD|HDR10|HDR|NF|AMZN|DSNP|ZEE5|SONYLIV|JIOCINEMA|HOTSTAR|HIN|DUAL|MULTI|BOLLYWOOD|HOLLYWOOD|TOLLYWOOD)\\s+(?=.{2,})",
+        RegexOption.IGNORE_CASE
+    )
+
     // Strips noise inside brackets/parens while preserving sequel info like "(Part 2)" or "(Chapter 2)"
     private val bracketNoiseRegex = Regex(
         "[\\(\\[\\{](?!\\s*(?:part|chapter|vol\\.?|volume)\\s*[0-9ivx]+\\s*[\\)\\]\\}])[^\\)\\]\\}]*" +
             "(?:hindi|hin|dub|dubbed|dual|multi|audio|eng|english|tam|tamil|tel|telugu|mal|malayalam|kan|kannada|punjabi|marathi|bengali|org|original|" +
             "4k|uhd|2160p|1080p|720p|480p|360p|fhd|hd|sd|cam|hdcam|camrip|hdts|ts|web[-\\s]?dl|webdl|webrip|bluray|blu[-\\s]?ray|brrip|bdrip|dvdrip|hdrip|hdtv|" +
-            "hevc|x264|x265|h264|h265|10bit|hdr|hdr10|imax|remux|atmos|ddp|aac|ac3|uncut|extended|unrated|remastered|nf|amzn|dsnp|jio|zee5|sony|" +
-            "esub|esubs|msub|msubs|sub|subbed|hq|v2|line|proper|repack|60fps|(?:19|20)\\d{2})[^\\)\\]\\}]*[\\)\\]\\}]",
+            "hevc|x264|x265|h264|h265|10bit|hdr|hdr10|imax|remux|atmos|ddp|aac|ac3|uncut|extended|unrated|remastered|reloaded|directors?\\s*cut|" +
+            "nf|amzn|dsnp|jio|zee5|sony|esub|esubs|msub|msubs|sub|subbed|hq|v2|line|proper|repack|60fps|season\\s*\\d+|s\\d{1,2}|(?:19|20)\\d{2})[^\\)\\]\\}]*[\\)\\]\\}]",
         RegexOption.IGNORE_CASE
     )
 
+    private val bracketedYearRegex = Regex("[\\(\\[\\{]\\s*((?:19|20)\\d{2})\\s*[\\)\\]\\}]")
     private val emptyBracketRegex = Regex("[\\(\\[\\{]\\s*[\\)\\]\\}]")
 
     private val inlineQualityLanguageRegex = Regex(
         "\\b(?:" +
             "hindi\\s*dubbed|hindi\\s*dub|hin\\s*dub|in\\s*hindi|dubbed\\s*hindi|" +
+            "tamil\\s*dubbed|tamil\\s*dub|telugu\\s*dubbed|telugu\\s*dub|malayalam\\s*dubbed|kannada\\s*dubbed|english\\s*dubbed|eng\\s*dub|" +
             "dual\\s*audio|multi\\s*audio|org\\s*audio|" +
+            "extended\\s*cut|director'?s?\\s*cut|theatrical\\s*cut|final\\s*cut|special\\s*edition|" +
+            "full\\s*movie|hindi\\s*movie|south\\s*movie|complete\\s*series|all\\s*seasons|web\\s*series|" +
+            "s\\d{1,2}\\s*[-–to]+\\s*s?\\d{1,2}|seasons?\\s*\\d+\\s*[-–to]+\\s*\\d+|" +
             "hindi|hin|dubbed|dub|dual|multi|" +
             "2160p|1080p|720p|480p|360p|4k|uhd|fhd|" +
             "web[-\\s]?dl|webdl|webrip|bluray|blu[-\\s]?ray|brrip|bdrip|dvdrip|hdrip|hdtv|hdcam|camrip|hdts|telesync|" +
@@ -53,54 +65,94 @@ object StreamMatcher {
     )
 
     private val trailingStandaloneTagRegex = Regex(
-        "(?:\\s*[-|•/]+\\s*|\\s+)(?:hd|sd|cam|ts|eng|english|tamil|telugu|malayalam|kannada|punjabi|in|ind|hi|en)\\s*$",
+        "(?:\\s*[-|•/]+\\s*|\\s+)(?:hd|sd|cam|ts|eng|english|tamil|telugu|malayalam|kannada|punjabi|marathi|bengali|in|ind|hi|en|s\\d{1,2}|season\\s*\\d+)\\s*$",
         RegexOption.IGNORE_CASE
     )
 
-    private val yearRegex = Regex("\\b((?:19|20)\\d{2})\\b")
+    private val trailingBareYearRegex = Regex("(?:\\s*[-|•/]+\\s*|\\s+)((?:19|20)\\d{2})\\s*$")
+    private val anyYearRegex = Regex("\\b((?:19|20)\\d{2})\\b")
+    private val spacedAcronymRegex = Regex("\\b(?:[a-z]\\s+){1,5}[a-z]\\b")
+    private val combiningMarksRegex = Regex("\\p{InCombiningDiacriticalMarks}+")
 
     private val sequelDigitRegex = Regex("\\b(?:part\\s*|chapter\\s*|vol\\.?\\s*|volume\\s*)?(\\d+)\\b", RegexOption.IGNORE_CASE)
     private val sequelRomanRegex = Regex("\\b(ii|iii|iv|v)\\b", RegexOption.IGNORE_CASE)
 
-    private val hindiDubbedRegex = Regex(
-        "\\b(hindi\\s*dubbed|hindi\\s*dub|hin\\s*dub|in\\s*hindi|south\\s*hindi|hollywood\\s*hindi|dubbed\\s*hindi|hindi\\s*audio|hin[-\\s/+]*eng|eng[-\\s/+]*hin|dubbed|dub)\\b",
+    // Strict Hindi Dubbed regex: NEVER matches bare "dub" or "dubbed" without explicit Hindi context!
+    private val explicitHindiDubPhraseRegex = Regex(
+        "\\b(?:hindi\\s*dubbed|hindi\\s*dub|hin\\s*dub|dubbed\\s*(?:in\\s*)?hindi|in\\s*hindi|" +
+            "south\\s*hindi|hollywood\\s*hindi|hindi\\s*audio|hin[-\\s/+]*eng|eng[-\\s/+]*hin)\\b",
         RegexOption.IGNORE_CASE
     )
-    private val hindiRegex = Regex(
-        "\\b(hindi|hin|bollywood|bwood|ind\\s*hindi|in\\s*-\\s*hi|desiflix|indian\\s*web|indian\\s*movies|india\\s*vod)\\b",
+
+    // Unambiguous Hindi language markers (excludes generic "indian movies" to avoid mislabeling Telugu/Tamil as Hindi)
+    private val explicitHindiRegex = Regex(
+        "(?:\\b(?:hindi|hin|bollywood|bwood|desiflix)\\b|" +
+            "(?:^|[\\s\\[\\(\\|/\\-])(?:in|ind)\\s*[-/|]\\s*hi\\b|" +
+            "^\\s*hi\\s*[-|:>/]+|" +
+            "[\\[\\(]\\s*hi\\s*[\\]\\)])",
         RegexOption.IGNORE_CASE
     )
+
+    private val bareDubWordRegex = Regex("\\b(dubbed|dub)\\b", RegexOption.IGNORE_CASE)
+
     private val dualMultiRegex = Regex(
-        "\\b(dual\\s*audio|multi\\s*audio|dual|multi|hin\\s*\\+\\s*eng|eng\\s*\\+\\s*hin)\\b",
+        "\\b(dual\\s*audio|multi\\s*audio|dual\\s*lang(?:uage)?|multi\\s*lang(?:uage)?|dual|multi|hin\\s*[+/&-]\\s*eng|eng\\s*[+/&-]\\s*hin)\\b",
         RegexOption.IGNORE_CASE
     )
+
+    // Non-Hindi regional & foreign language markers (used to avoid false Hindi badges on non-Hindi dubs)
+    private val tamilRegex = Regex("\\b(tamil|tam)\\b", RegexOption.IGNORE_CASE)
+    private val teluguRegex = Regex("\\b(telugu|tel)\\b", RegexOption.IGNORE_CASE)
+    private val malayalamRegex = Regex("\\b(malayalam|mal)\\b", RegexOption.IGNORE_CASE)
+    private val kannadaRegex = Regex("\\b(kannada|kan)\\b", RegexOption.IGNORE_CASE)
+    private val punjabiRegex = Regex("\\b(punjabi|pun)\\b", RegexOption.IGNORE_CASE)
+    private val marathiRegex = Regex("\\b(marathi|mar)\\b", RegexOption.IGNORE_CASE)
+    private val bengaliRegex = Regex("\\b(bengali|bangla)\\b", RegexOption.IGNORE_CASE)
     private val englishRegex = Regex("\\b(eng|english|hollywood)\\b", RegexOption.IGNORE_CASE)
+    private val otherForeignLangRegex = Regex(
+        "\\b(spanish|espanol|latino|castellano|french|francais|vff|vfq|german|deutsch|italian|italiano|" +
+            "arabic|turkish|russian|portuguese|dublado|korean|japanese|chinese|mandarin|cantonese|thai|" +
+            "vietnamese|indonesian|polish|dutch|swedish|gujarati|bhojpuri|odia|assamese)\\b",
+        RegexOption.IGNORE_CASE
+    )
 
     /**
-     * Extracts clean canonical title without IPTV/Stalker provider prefixes, language/quality tags,
-     * brackets, or year suffixes.
+     * Extracts clean canonical title without IPTV/Stalker provider prefixes, diacritics,
+     * language/quality tags, brackets, or release year suffixes.
+     * Preserves numeric titles like "1917", "2012", and sequel numbers like "2", "3".
      */
-    fun cleanTitle(raw: String): String {
-        var text = raw.trim()
+    fun cleanTitle(raw: String, stripTrailingBareYear: Boolean = true): String {
+        var text = stripDiacritics(raw.trim())
         text = leadingProviderPrefixRegex.replace(text, " ")
+        text = leadingSpaceTagRegex.replace(text, " ")
         text = bracketNoiseRegex.replace(text, " ")
+        text = bracketedYearRegex.replace(text, " ")
         text = emptyBracketRegex.replace(text, " ")
         text = inlineQualityLanguageRegex.replace(text, " ")
-        text = yearRegex.replace(text, " ")
+        if (stripTrailingBareYear) {
+            val withoutYear = trailingBareYearRegex.replace(text, " ").trim()
+            if (withoutYear.replace(Regex("[^a-zA-Z0-9]"), "").length >= 2) {
+                text = withoutYear
+            }
+        }
         text = trailingStandaloneTagRegex.replace(text, " ")
         text = text.replace("&", " and ")
+            .replace("+", " and ")
             .replace("’", "'")
             .replace("'", "")
             .replace(".", " ")
             .replace("_", " ")
             .replace(Regex("[^a-zA-Z0-9\\s]"), " ")
-        text = normalizeRomanAndNumbers(text)
-        return text.lowercase().replace(Regex("\\s+"), " ").trim()
+        text = normalizeWordsAndNumbers(text)
+        text = text.lowercase().replace(Regex("\\s+"), " ").trim()
+        text = collapseSpacedAcronyms(text)
+        return text
     }
 
     /**
      * Generates normalized search/match aliases for a TMDB movie/series title
-     * (full title, original title, base title before colon/hyphen, and without leading "The ").
+     * (full title, original title, base title before colon/hyphen, with & without year-in-title,
+     * and without leading articles "The "/"A "/"An ").
      */
     fun buildTargetAliases(title: String, originalTitle: String): List<String> {
         val rawVariants = buildList {
@@ -114,9 +166,14 @@ object StreamMatcher {
             if (originalTitle.contains(" - ")) add(originalTitle.substringBefore(" - "))
         }
         return rawVariants
-            .map { cleanTitle(it) }
+            .flatMap { variant ->
+                val standard = cleanTitle(variant, stripTrailingBareYear = true)
+                val keepYear = cleanTitle(variant, stripTrailingBareYear = false)
+                listOf(standard, keepYear)
+            }
             .flatMap { cleaned ->
-                if (cleaned.startsWith("the ")) listOf(cleaned, cleaned.removePrefix("the ").trim())
+                val noArticle = stripLeadingArticle(cleaned)
+                if (noArticle != cleaned && noArticle.length >= 2) listOf(cleaned, noArticle)
                 else listOf(cleaned)
             }
             .filter { it.length >= 2 }
@@ -129,27 +186,39 @@ object StreamMatcher {
      */
     fun buildPortalSearchQueries(title: String, originalTitle: String): List<String> {
         val list = mutableListOf<String>()
-        val primary = title.replace(Regex("[^a-zA-Z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
+        val primary = stripDiacritics(title).replace(Regex("[^a-zA-Z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ").trim()
         if (primary.length >= 2) list.add(primary)
         if (title.contains(":")) {
-            val beforeColon = title.substringBefore(":")
+            val beforeColon = stripDiacritics(title.substringBefore(":"))
                 .replace(Regex("[^a-zA-Z0-9\\s]"), " ")
                 .replace(Regex("\\s+"), " ")
                 .trim()
             if (beforeColon.length >= 3) list.add(beforeColon)
         }
-        val origAscii = originalTitle.replace(Regex("[^a-zA-Z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
+        val origAscii = stripDiacritics(originalTitle).replace(Regex("[^a-zA-Z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ").trim()
         if (origAscii.length >= 3 && !origAscii.equals(primary, ignoreCase = true)) {
             list.add(origAscii)
         }
         return list.distinct().take(3)
     }
 
-    fun extractYear(raw: String): String = yearRegex.find(raw)?.groupValues?.getOrNull(1).orEmpty()
+    /**
+     * Extracts release year cleanly, preferring bracketed `(2024)` / `[2024]` over numeric title words like "1917".
+     */
+    fun extractYear(raw: String): String {
+        bracketedYearRegex.findAll(raw).lastOrNull()?.groupValues?.getOrNull(1)?.let { return it }
+        val allYears = anyYearRegex.findAll(raw).map { it.groupValues[1] }.toList()
+        if (allYears.isEmpty()) return ""
+        // If there are multiple years (e.g., "Blade Runner 2049 2017"), prefer the last realistic release year
+        return allYears.lastOrNull { (it.toIntOrNull() ?: 0) in 1920..2030 } ?: allYears.last()
+    }
 
     /**
      * Strict + smart confidence scorer (0..100). Returns >= 72 ONLY for genuine matches.
-     * Prevents false-positive sequel mismatches (e.g., "Pushpa" vs "Pushpa 2") and mismatched release years.
+     * Tolerates minor punctuation, prefix/suffix tags, +/- 1 year (or missing year), and extra words
+     * when the core title aligns, while blocking sequel mismatches and conflicting release years.
      */
     fun scoreCandidate(
         candidateRawName: String,
@@ -165,8 +234,16 @@ object StreamMatcher {
             if (targetTmdbId == candidateTmdbId) return 100
         }
 
-        val candClean = cleanTitle(candidateRawName)
-        if (candClean.isBlank()) return 0
+        val candClean = cleanTitle(candidateRawName, stripTrailingBareYear = true)
+        val candKeepYear = cleanTitle(candidateRawName, stripTrailingBareYear = false)
+        val candVariants = listOf(candClean, candKeepYear)
+            .flatMap { c ->
+                val noArt = stripLeadingArticle(c)
+                if (noArt != c && noArt.length >= 2) listOf(c, noArt) else listOf(c)
+            }
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (candVariants.isEmpty()) return 0
 
         val candYearNum = candidateYear.take(4).toIntOrNull()
             ?: extractYear(candidateRawName).toIntOrNull()
@@ -177,7 +254,12 @@ object StreamMatcher {
             return 0
         }
 
-        val yearBonus = if (candYearNum != null && targetYearNum != null && candYearNum == targetYearNum) 8 else 0
+        val yearBonus = when {
+            candYearNum != null && targetYearNum != null && candYearNum == targetYearNum -> 8
+            candYearNum != null && targetYearNum != null && abs(candYearNum - targetYearNum) == 1 -> 4
+            else -> 0
+        }
+
         val aliases = buildTargetAliases(targetTitle, targetOriginalTitle)
         if (aliases.isEmpty()) return 0
 
@@ -187,74 +269,84 @@ object StreamMatcher {
 
         // Prevent sequel mismatches (e.g., target "Pushpa 2" must NOT match "Pushpa" and vice versa)
         if (targetSequelToken != candSequelToken) {
-            if (candClean !in aliases) return 0
+            if (candVariants.none { it in aliases }) return 0
         }
 
         var bestScore = 0
         for ((idx, alias) in aliases.withIndex()) {
             val aliasPenalty = if (idx == 0) 0 else 4
-
-            // Exact normalized match
-            if (candClean == alias) {
-                bestScore = maxOf(bestScore, (96 - aliasPenalty + yearBonus).coerceAtMost(99))
-                continue
-            }
-
-            // Also test without leading "the " on candidate side
-            val candNoThe = candClean.removePrefix("the ").trim()
-            if (candNoThe.isNotBlank() && candNoThe == alias) {
-                bestScore = maxOf(bestScore, (95 - aliasPenalty + yearBonus).coerceAtMost(99))
-                continue
-            }
-
             val aliasTokens = alias.split(" ").filter { it.isNotBlank() }
-            val candTokens = candClean.split(" ").filter { it.isNotBlank() }
-            if (aliasTokens.isEmpty() || candTokens.isEmpty()) continue
+            val compactAlias = alias.replace(" ", "")
+            if (aliasTokens.isEmpty()) continue
 
-            val intersection = aliasTokens.intersect(candTokens.toSet()).size
-            val union = (aliasTokens + candTokens).toSet().size
-            val jaccard = intersection.toDouble() / union.toDouble()
-            val recall = intersection.toDouble() / aliasTokens.size.toDouble()
-            val precision = intersection.toDouble() / candTokens.size.toDouble()
-
-            // For single-word titles (like "Jawan", "Animal", "Leo", "Kalki"), enforce strict precision
-            if (aliasTokens.size == 1) {
-                val word = aliasTokens.first()
-                if (word.length <= 3) {
-                    if (candTokens.size == 1 && candTokens.first() == word) {
-                        bestScore = maxOf(bestScore, (95 - aliasPenalty + yearBonus).coerceAtMost(99))
-                    } else if (candTokens.first() == word && yearBonus > 0 && candTokens.size <= 3) {
-                        bestScore = maxOf(bestScore, 84 - aliasPenalty)
-                    }
-                } else {
-                    if (candTokens.contains(word) && precision >= 0.5) {
-                        val score = (80 + (precision * 12).toInt() + yearBonus - aliasPenalty).coerceAtMost(95)
-                        bestScore = maxOf(bestScore, score)
-                    } else if (candTokens.size == 1 && levenshtein(word, candTokens.first()) <= 1) {
-                        bestScore = maxOf(bestScore, (88 - aliasPenalty + yearBonus).coerceAtMost(96))
-                    }
+            for (cand in candVariants) {
+                // Exact normalized match
+                if (cand == alias) {
+                    bestScore = maxOf(bestScore, (96 - aliasPenalty + yearBonus).coerceAtMost(99))
+                    continue
                 }
-                continue
-            }
 
-            // Multi-word titles
-            if (recall >= 0.99 && precision >= 0.55) {
-                val score = (84 + (jaccard * 10).toInt() + yearBonus - aliasPenalty).coerceAtMost(97)
-                bestScore = maxOf(bestScore, score)
-            } else if (jaccard >= 0.68) {
-                val score = (74 + (jaccard * 16).toInt() + yearBonus - aliasPenalty).coerceAtMost(93)
-                bestScore = maxOf(bestScore, score)
-            } else if (recall >= 0.78 && yearBonus > 0 && precision >= 0.50) {
-                bestScore = maxOf(bestScore, (76 + yearBonus - aliasPenalty).coerceAtMost(90))
-            } else {
-                // Close spelling typo / spacing tolerance (e.g. "Kalki 2898 A D" vs "Kalki 2898 AD")
-                val compactAlias = alias.replace(" ", "")
-                val compactCand = candClean.replace(" ", "")
-                val dist = levenshtein(compactAlias, compactCand)
-                val maxLen = maxOf(compactAlias.length, compactCand.length).coerceAtLeast(1)
-                val similarity = 1.0 - (dist.toDouble() / maxLen.toDouble())
-                if (similarity >= 0.85) {
-                    bestScore = maxOf(bestScore, (78 + (similarity * 14).toInt() + yearBonus - aliasPenalty).coerceAtMost(94))
+                val compactCand = cand.replace(" ", "")
+                // Exact compact match (e.g., "Spider-Man" vs "Spiderman", "K.G.F 2" vs "KGF2")
+                if (compactCand == compactAlias && compactAlias.length >= 3) {
+                    bestScore = maxOf(bestScore, (94 - aliasPenalty + yearBonus).coerceAtMost(98))
+                    continue
+                }
+
+                val candTokens = cand.split(" ").filter { it.isNotBlank() }
+                if (candTokens.isEmpty()) continue
+
+                val intersection = aliasTokens.intersect(candTokens.toSet()).size
+                val union = (aliasTokens + candTokens).toSet().size
+                val jaccard = intersection.toDouble() / union.toDouble()
+                val recall = intersection.toDouble() / aliasTokens.size.toDouble()
+                val precision = intersection.toDouble() / candTokens.size.toDouble()
+
+                if (aliasTokens.size == 1) {
+                    val word = aliasTokens.first()
+                    if (word.length <= 3) {
+                        if (candTokens.size == 1 && candTokens.first() == word) {
+                            bestScore = maxOf(bestScore, (95 - aliasPenalty + yearBonus).coerceAtMost(99))
+                        } else if (candTokens.first() == word && yearBonus > 0 && candTokens.size <= 3) {
+                            bestScore = maxOf(bestScore, 84 - aliasPenalty)
+                        }
+                    } else {
+                        if (candTokens.contains(word) && precision >= 0.50) {
+                            val score = (80 + (precision * 12).toInt() + yearBonus - aliasPenalty).coerceAtMost(95)
+                            bestScore = maxOf(bestScore, score)
+                        } else if (candTokens.first() == word && yearBonus >= 4 && candTokens.size <= 4) {
+                            // e.g., target "Jawan" (2023) vs "Jawan Special Cut Version" (2023)
+                            bestScore = maxOf(bestScore, (76 + yearBonus - aliasPenalty).coerceAtMost(90))
+                        } else if (candTokens.size == 1 && levenshtein(word, candTokens.first()) <= 1) {
+                            bestScore = maxOf(bestScore, (88 - aliasPenalty + yearBonus).coerceAtMost(96))
+                        } else if (word.length >= 6 && levenshtein(compactAlias, compactCand) <= 1) {
+                            bestScore = maxOf(bestScore, (84 - aliasPenalty + yearBonus).coerceAtMost(94))
+                        }
+                    }
+                    continue
+                }
+
+                // Multi-word titles
+                if (recall >= 0.99 && precision >= 0.50) {
+                    val score = (84 + (jaccard * 10).toInt() + yearBonus - aliasPenalty).coerceAtMost(97)
+                    bestScore = maxOf(bestScore, score)
+                } else if (recall >= 0.99 && cand.startsWith("$alias ") && candTokens.size <= aliasTokens.size + 3) {
+                    // Core title aligns cleanly at start with extra subtitle/edition words
+                    val score = (78 + yearBonus - aliasPenalty).coerceAtMost(93)
+                    bestScore = maxOf(bestScore, score)
+                } else if (jaccard >= 0.66) {
+                    val score = (74 + (jaccard * 16).toInt() + yearBonus - aliasPenalty).coerceAtMost(93)
+                    bestScore = maxOf(bestScore, score)
+                } else if (recall >= 0.75 && yearBonus >= 4 && precision >= 0.45) {
+                    bestScore = maxOf(bestScore, (75 + yearBonus - aliasPenalty).coerceAtMost(90))
+                } else {
+                    // Close spelling typo / spacing tolerance (e.g., "Baahubali 2" vs "Bahubali 2", "Kalki 2898 AD")
+                    val dist = levenshtein(compactAlias, compactCand)
+                    val maxLen = maxOf(compactAlias.length, compactCand.length).coerceAtLeast(1)
+                    val similarity = 1.0 - (dist.toDouble() / maxLen.toDouble())
+                    if (similarity >= 0.85) {
+                        bestScore = maxOf(bestScore, (78 + (similarity * 14).toInt() + yearBonus - aliasPenalty).coerceAtMost(94))
+                    }
                 }
             }
         }
@@ -281,7 +373,6 @@ object StreamMatcher {
             return true
         }
 
-        // Only evaluate title overlap when the label actually looks like a movie/release filename
         val looksLikeReleaseTitle = label.contains(Regex("\\.(mkv|mp4|avi|mov|m4v|ts|webm)\\b", RegexOption.IGNORE_CASE)) ||
             candYear != null ||
             label.contains(Regex("\\b(1080p|720p|2160p|4k|web[-.]?dl|webrip|bluray|brrip|hdrip|x264|x265|hevc)\\b", RegexOption.IGNORE_CASE))
@@ -299,7 +390,6 @@ object StreamMatcher {
         val labelTokens = cleanedLabel.split(" ").filter { it.length >= 2 }.toSet()
         if (labelTokens.isEmpty()) return false
 
-        // Reject if NONE of the aliases share any meaningful token with the release title
         val hasOverlap = aliases.any { alias ->
             val aliasTokens = alias.split(" ").filter { it.length >= 2 }
             if (aliasTokens.isEmpty()) return@any true
@@ -317,10 +407,8 @@ object StreamMatcher {
 
     /**
      * Evaluates strict content-aware Hindi / Hindi Dubbed / Dual / Multi priority across BOTH
-     * stream title and portal category name:
-     * - Hindi (`hi`) content: prioritize Hindi streams first.
-     * - English/Hollywood (`en`) & South Indian (`te`, `ta`, `ml`, `kn`) content:
-     *   prioritize Hindi Dubbed first, then Hindi / Dual / Multi, keeping original/non-Hindi as fallback.
+     * stream title, category name, and audio metadata — without falsely labeling non-Hindi dubs
+     * (e.g., Tamil Dubbed, Telugu Dubbed, English Dubbed, Spanish Dub) as "Hindi Dubbed".
      */
     fun buildScoredStream(
         id: String,
@@ -336,37 +424,68 @@ object StreamMatcher {
         originalLanguage: String = "",
         extraMeta: String = ""
     ): ResolvedStream {
-        val combinedMeta = "$rawTitle $categoryName $extraMeta $url $sourceName"
-        val lower = combinedMeta.lowercase()
+        // Inspect title + category + audio metadata for language (avoid matching random server hostnames in URL/sourceName)
+        val langProbe = "$rawTitle $categoryName $extraMeta"
+        val qualityProbe = "$rawTitle $categoryName $extraMeta $url $sourceName".lowercase()
 
         val quality = when {
-            lower.contains("2160") || lower.contains("4k") || lower.contains("uhd") -> "4K"
-            lower.contains("1080") || lower.contains("fhd") -> "1080p"
-            lower.contains("720") -> "720p"
-            lower.contains("480") || lower.contains("sd") -> "480p"
+            qualityProbe.contains("2160") || qualityProbe.contains("4k") || qualityProbe.contains("uhd") -> "4K"
+            qualityProbe.contains("1080") || qualityProbe.contains("fhd") -> "1080p"
+            qualityProbe.contains("720") -> "720p"
+            qualityProbe.contains("480") || qualityProbe.contains("sd") -> "480p"
             else -> "HD"
         }
 
-        val hasHindiDubbed = hindiDubbedRegex.containsMatchIn(combinedMeta)
-        val hasHindi = hindiRegex.containsMatchIn(combinedMeta)
-        val hasDualOrMulti = dualMultiRegex.containsMatchIn(combinedMeta)
+        val hasExplicitHindi = explicitHindiRegex.containsMatchIn(langProbe)
+        val hasBareDub = bareDubWordRegex.containsMatchIn(langProbe)
+        val hasHindiDubbed = explicitHindiDubPhraseRegex.containsMatchIn(langProbe) ||
+            (hasExplicitHindi && hasBareDub)
+        val hasRawDualMulti = dualMultiRegex.containsMatchIn(langProbe)
+
+        val hasTamil = tamilRegex.containsMatchIn(langProbe)
+        val hasTelugu = teluguRegex.containsMatchIn(langProbe)
+        val hasMalayalam = malayalamRegex.containsMatchIn(langProbe)
+        val hasKannada = kannadaRegex.containsMatchIn(langProbe)
+        val hasPunjabi = punjabiRegex.containsMatchIn(langProbe)
+        val hasMarathi = marathiRegex.containsMatchIn(langProbe)
+        val hasBengali = bengaliRegex.containsMatchIn(langProbe)
+        val hasEnglish = englishRegex.containsMatchIn(langProbe)
+        val hasOtherForeign = otherForeignLangRegex.containsMatchIn(langProbe)
+
+        val hasNonHindiExplicitLang = hasTamil || hasTelugu || hasMalayalam || hasKannada ||
+            hasPunjabi || hasMarathi || hasBengali || hasEnglish || hasOtherForeign
+
+        // Dual/Multi counts for Hindi priority unless it explicitly names only non-Hindi foreign languages (e.g., Spanish/French/Arabic)
+        val hasHindiCapableDualMulti = hasRawDualMulti && (hasExplicitHindi || !hasOtherForeign)
 
         val origLang = originalLanguage.trim().lowercase()
         val isForeignOrSouth = origLang in setOf("en", "te", "ta", "ml", "kn")
         val isHindiOriginal = origLang == "hi"
 
-        // For native Hindi movies/series, an untagged match from a Bollywood/Indian/general Xtream/Stalker VOD is naturally Hindi
-        val isHindiPriority = hasHindiDubbed || hasHindi || hasDualOrMulti ||
-            (isHindiOriginal && !englishRegex.containsMatchIn(combinedMeta) &&
-                (engine == SourceEngine.XTREAM || engine == SourceEngine.STALKER))
+        // Native Hindi movies/series on Xtream/Stalker with no competing non-Hindi tag are naturally Hindi
+        val isImplicitNativeHindi = isHindiOriginal &&
+            !hasNonHindiExplicitLang &&
+            !hasBareDub &&
+            (engine == SourceEngine.XTREAM || engine == SourceEngine.STALKER)
+
+        val isHindiPriority = hasHindiDubbed || hasExplicitHindi || hasHindiCapableDualMulti || isImplicitNativeHindi
 
         val languageLabel = when {
             hasHindiDubbed -> "Hindi Dubbed"
-            hasHindi && hasDualOrMulti -> "Hindi / Dual"
-            hasHindi -> if (isForeignOrSouth) "Hindi Dubbed" else "Hindi"
-            hasDualOrMulti -> "Dual / Multi"
-            isHindiOriginal && isHindiPriority -> "Hindi"
-            englishRegex.containsMatchIn(combinedMeta) -> "English"
+            hasExplicitHindi && hasHindiCapableDualMulti -> "Hindi / Dual"
+            hasExplicitHindi -> if (isForeignOrSouth) "Hindi Dubbed" else "Hindi"
+            hasHindiCapableDualMulti -> "Dual / Multi"
+            hasTamil -> if (hasBareDub) "Tamil Dubbed" else "Tamil"
+            hasTelugu -> if (hasBareDub) "Telugu Dubbed" else "Telugu"
+            hasMalayalam -> if (hasBareDub) "Malayalam Dubbed" else "Malayalam"
+            hasKannada -> if (hasBareDub) "Kannada Dubbed" else "Kannada"
+            hasPunjabi -> "Punjabi"
+            hasMarathi -> "Marathi"
+            hasBengali -> "Bengali"
+            hasEnglish -> if (hasBareDub) "English Dubbed" else "English"
+            hasOtherForeign -> if (hasBareDub) "Foreign Dub" else "Foreign"
+            isImplicitNativeHindi -> "Hindi"
+            hasBareDub -> "Dubbed"
             else -> "Global"
         }
 
@@ -377,22 +496,22 @@ object StreamMatcher {
             score += when {
                 isForeignOrSouth -> when {
                     hasHindiDubbed -> 940
-                    hasHindi && hasDualOrMulti -> 880
-                    hasHindi -> 820
-                    hasDualOrMulti -> 650
+                    hasExplicitHindi && hasHindiCapableDualMulti -> 880
+                    hasExplicitHindi -> 820
+                    hasHindiCapableDualMulti -> 650
                     else -> 0
                 }
                 isHindiOriginal -> when {
-                    hasHindi || hasHindiDubbed -> 900
-                    hasDualOrMulti -> 700
-                    isHindiPriority -> 640
+                    hasExplicitHindi || hasHindiDubbed -> 900
+                    hasHindiCapableDualMulti -> 700
+                    isImplicitNativeHindi -> 640
                     else -> 0
                 }
                 else -> when {
                     hasHindiDubbed -> 880
-                    hasHindi && hasDualOrMulti -> 830
-                    hasHindi -> 770
-                    hasDualOrMulti -> 600
+                    hasExplicitHindi && hasHindiCapableDualMulti -> 830
+                    hasExplicitHindi -> 770
+                    hasHindiCapableDualMulti -> 600
                     else -> 0
                 }
             }
@@ -443,14 +562,39 @@ object StreamMatcher {
         )
     }
 
-    private fun normalizeRomanAndNumbers(input: String): String {
+    private fun stripDiacritics(input: String): String {
+        val normalized = Normalizer.normalize(input, Normalizer.Form.NFD)
+        return combiningMarksRegex.replace(normalized, "")
+    }
+
+    private fun stripLeadingArticle(cleaned: String): String {
+        return when {
+            cleaned.startsWith("the ") -> cleaned.removePrefix("the ").trim()
+            cleaned.startsWith("a ") -> cleaned.removePrefix("a ").trim()
+            cleaned.startsWith("an ") -> cleaned.removePrefix("an ").trim()
+            else -> cleaned
+        }
+    }
+
+    private fun collapseSpacedAcronyms(input: String): String {
+        return spacedAcronymRegex.replace(input) { match ->
+            match.value.replace(" ", "")
+        }
+    }
+
+    private fun normalizeWordsAndNumbers(input: String): String {
         return input
             .replace(Regex("\\bpart\\s+one\\b", RegexOption.IGNORE_CASE), "1")
             .replace(Regex("\\bpart\\s+two\\b", RegexOption.IGNORE_CASE), "2")
             .replace(Regex("\\bpart\\s+three\\b", RegexOption.IGNORE_CASE), "3")
+            .replace(Regex("\\bpart\\s+four\\b", RegexOption.IGNORE_CASE), "4")
             .replace(Regex("\\bchapter\\s+one\\b", RegexOption.IGNORE_CASE), "1")
             .replace(Regex("\\bchapter\\s+two\\b", RegexOption.IGNORE_CASE), "2")
-            .replace(Regex("\\b(?:part|chapter)\\s+(\\d+)\\b", RegexOption.IGNORE_CASE), "$1")
+            .replace(Regex("\\bchapter\\s+three\\b", RegexOption.IGNORE_CASE), "3")
+            .replace(Regex("\\b(?:part|pt|chapter|ch|vol|volume)\\s+(\\d+)\\b", RegexOption.IGNORE_CASE), "$1")
+            .replace(Regex("\\bversus\\b", RegexOption.IGNORE_CASE), "vs")
+            .replace(Regex("\\bmister\\b", RegexOption.IGNORE_CASE), "mr")
+            .replace(Regex("\\bdoctor\\b", RegexOption.IGNORE_CASE), "dr")
             .replace(Regex("\\bii\\b", RegexOption.IGNORE_CASE), "2")
             .replace(Regex("\\biii\\b", RegexOption.IGNORE_CASE), "3")
             .replace(Regex("\\biv\\b", RegexOption.IGNORE_CASE), "4")
@@ -460,7 +604,7 @@ object StreamMatcher {
         val tokens = cleaned.split(" ").filter { it.isNotBlank() }
         if (tokens.size <= 1) return ""
 
-        // Only consider trailing/non-leading sequel numbers (2..9) or Roman numerals so titles like "3 Idiots" or "V" don't misfire
+        // Only consider non-leading sequel numbers (2..9) or Roman numerals so titles like "3 Idiots" or "V" don't misfire
         val tailText = tokens.drop(1).joinToString(" ")
         val digitMatches = sequelDigitRegex.findAll(tailText)
             .map { it.groupValues[1] }
@@ -471,10 +615,10 @@ object StreamMatcher {
             .toList()
         if (digitMatches.isNotEmpty()) return digitMatches.last()
 
-        val romanMatch = sequelRomanRegex.findAll(tailText)
+        return sequelRomanRegex.findAll(tailText)
             .map { it.groupValues[1].lowercase() }
             .lastOrNull()
-        return romanMatch.orEmpty()
+            .orEmpty()
     }
 
     private fun levenshtein(a: String, b: String): Int {
