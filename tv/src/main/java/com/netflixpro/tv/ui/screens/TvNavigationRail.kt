@@ -24,11 +24,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.LiveTv
-import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -48,6 +45,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.netflixpro.tv.ui.components.TvIcons
 import com.netflixpro.tv.ui.theme.BebasNeueFamily
 import com.netflixpro.tv.ui.theme.TvColors
 import com.netflixpro.tv.ui.viewmodel.TvNavSection
@@ -245,9 +243,9 @@ private fun TvRailItem(
 
 private fun sectionIcon(section: TvNavSection): ImageVector = when (section) {
     TvNavSection.HOME -> Icons.Rounded.Home
-    TvNavSection.MOVIES -> Icons.Rounded.Movie
-    TvNavSection.SERIES -> Icons.Rounded.Tv
-    TvNavSection.LIVE_TV -> Icons.Rounded.LiveTv
+    TvNavSection.MOVIES -> TvIcons.Movie
+    TvNavSection.SERIES -> TvIcons.Tv
+    TvNavSection.LIVE_TV -> TvIcons.LiveTv
     TvNavSection.SEARCH -> Icons.Rounded.Search
     TvNavSection.SETTINGS -> Icons.Rounded.Settings
 }

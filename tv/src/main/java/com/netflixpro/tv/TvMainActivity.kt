@@ -207,6 +207,7 @@ private fun NetflixProTvAppRoot(
                             gistBundle = uiState.gistBundle,
                             isSyncingGist = uiState.isSyncingGist,
                             savedSources = uiState.savedSources,
+                            storageSummary = uiState.storageSummary,
                             onSaveGistUrl = { viewModel.saveGistUrl(it) },
                             onResetGistUrl = { viewModel.resetGistUrl() },
                             onSyncGist = { viewModel.syncGist(true) },

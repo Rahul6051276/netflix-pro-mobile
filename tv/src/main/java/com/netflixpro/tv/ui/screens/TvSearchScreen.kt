@@ -24,10 +24,8 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SpaceBar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.netflixpro.tv.data.model.MediaItem
 import com.netflixpro.tv.ui.components.TvFilterChip
+import com.netflixpro.tv.ui.components.TvIcons
 import com.netflixpro.tv.ui.components.TvPosterCard
 import com.netflixpro.tv.ui.theme.TvColors
 
@@ -124,14 +123,14 @@ fun TvSearchScreen(
                     modifier = Modifier.weight(1.2f),
                     onClick = { onQueryChanged("$query ") }
                 ) {
-                    Icon(Icons.Rounded.SpaceBar, contentDescription = "Space", modifier = Modifier.size(18.dp))
+                    Icon(TvIcons.SpaceBar, contentDescription = "Space", modifier = Modifier.size(18.dp))
                 }
                 TvKeyButton(
                     label = "DEL",
                     modifier = Modifier.weight(1f),
                     onClick = { if (query.isNotEmpty()) onQueryChanged(query.dropLast(1)) }
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.Backspace, contentDescription = "Delete", modifier = Modifier.size(18.dp))
+                    Icon(TvIcons.Backspace, contentDescription = "Delete", modifier = Modifier.size(18.dp))
                 }
                 TvKeyButton(
                     label = "CLEAR",

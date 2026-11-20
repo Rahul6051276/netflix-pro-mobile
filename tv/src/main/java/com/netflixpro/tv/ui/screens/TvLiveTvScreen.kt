@@ -27,7 +27,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -53,6 +52,7 @@ import com.netflixpro.tv.data.model.LiveTvChannel
 import com.netflixpro.tv.ui.components.TvActionButton
 import com.netflixpro.tv.ui.components.TvAsyncImage
 import com.netflixpro.tv.ui.components.TvFilterChip
+import com.netflixpro.tv.ui.components.TvIcons
 import com.netflixpro.tv.ui.components.engineBadgeColor
 import com.netflixpro.tv.ui.theme.TvColors
 
@@ -176,7 +176,7 @@ fun TvLiveTvScreen(
                         .padding(32.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.LiveTv,
+                        imageVector = TvIcons.LiveTv,
                         contentDescription = null,
                         tint = TvColors.TextMuted,
                         modifier = Modifier.size(52.dp)

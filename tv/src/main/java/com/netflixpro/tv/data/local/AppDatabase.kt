@@ -19,6 +19,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 abstract class AppDatabase : RoomDatabase() {
     abstract fun appDao(): AppDao
 
+    fun compactDatabase() {
+        runCatching {
+            openHelper.writableDatabase.query("PRAGMA wal_checkpoint(TRUNCATE)").use { it.moveToFirst() }
+        }
+    }
+
     companion object {
         @Volatile
         private var INSTANCE: AppDatabase? = null

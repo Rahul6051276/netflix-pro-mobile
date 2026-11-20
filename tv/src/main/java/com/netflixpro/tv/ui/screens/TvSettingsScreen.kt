@@ -23,12 +23,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Restore
-import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -56,6 +53,7 @@ import com.netflixpro.tv.data.local.SavedSourceEntity
 import com.netflixpro.tv.data.model.GistProviderBundle
 import com.netflixpro.tv.data.model.SourceEngine
 import com.netflixpro.tv.ui.components.TvActionButton
+import com.netflixpro.tv.ui.components.TvIcons
 import com.netflixpro.tv.ui.components.engineBadgeColor
 import com.netflixpro.tv.ui.theme.TvColors
 
@@ -65,6 +63,7 @@ fun TvSettingsScreen(
     gistBundle: GistProviderBundle?,
     isSyncingGist: Boolean,
     savedSources: List<SavedSourceEntity>,
+    storageSummary: String = "",
     onSaveGistUrl: (String) -> Unit,
     onResetGistUrl: () -> Unit,
     onSyncGist: () -> Unit,
@@ -155,7 +154,7 @@ fun TvSettingsScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         TvActionButton(
                             text = "Save & Sync",
-                            icon = Icons.Rounded.Save,
+                            icon = TvIcons.Save,
                             isPrimary = true,
                             enabled = !isSyncingGist,
                             onClick = { onSaveGistUrl(gistUrlDraft) },
@@ -171,7 +170,7 @@ fun TvSettingsScreen(
                         )
                         TvActionButton(
                             text = "Reset Default",
-                            icon = Icons.Rounded.Restore,
+                            icon = TvIcons.Restore,
                             isPrimary = false,
                             enabled = !isSyncingGist,
                             onClick = onResetGistUrl,
@@ -221,9 +220,16 @@ fun TvSettingsScreen(
                         tag = "tv_toggle_soaps"
                     )
                     Spacer(Modifier.height(4.dp))
+                    if (storageSummary.isNotBlank()) {
+                        Text(
+                            text = storageSummary,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = TvColors.MatchGreen
+                        )
+                    }
                     TvActionButton(
-                        text = "Clear Memory & Catalog Cache",
-                        icon = Icons.Rounded.CleaningServices,
+                        text = "Clear Memory & Storage Cache",
+                        icon = TvIcons.CleaningServices,
                         isPrimary = false,
                         onClick = onClearCache,
                         testTagName = "tv_clear_cache_button"
@@ -582,7 +588,7 @@ private fun TvSourceEditorDialog(
                 ) {
                     TvActionButton(
                         text = "Save Source",
-                        icon = Icons.Rounded.Save,
+                        icon = TvIcons.Save,
                         isPrimary = true,
                         enabled = url.isNotBlank(),
                         onClick = {

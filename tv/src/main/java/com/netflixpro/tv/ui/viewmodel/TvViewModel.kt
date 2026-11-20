@@ -99,6 +99,7 @@ data class TvUiState(
     val gistBundle: GistProviderBundle? = null,
     val isSyncingGist: Boolean = false,
     val savedSources: List<SavedSourceEntity> = emptyList(),
+    val storageSummary: String = "",
     val toastMessage: String? = null
 )
 
@@ -216,7 +217,17 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
             TvNavSection.MOVIES -> if (_uiState.value.movieGridItems.isEmpty()) selectMovieFilter(_uiState.value.selectedMovieFilterId)
             TvNavSection.SERIES -> if (_uiState.value.seriesGridItems.isEmpty()) selectSeriesFilter(_uiState.value.selectedSeriesFilterId)
             TvNavSection.LIVE_TV -> if (_uiState.value.liveCategories.isEmpty() && !_uiState.value.isLoadingLiveTv) loadLiveTv(false)
+            TvNavSection.SETTINGS -> refreshStorageSummary()
             else -> Unit
+        }
+    }
+
+    fun refreshStorageSummary() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val summary = (getApplication<Application>() as? NetflixProTvApplication)
+                ?.measureInternalStorageSummary()
+                .orEmpty()
+            _uiState.update { it.copy(storageSummary = summary) }
         }
     }
 
@@ -736,8 +747,10 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
     fun clearCache() {
         viewModelScope.launch(Dispatchers.IO) {
             repository.clearCatalogCache()
+            database.compactDatabase()
             (getApplication<Application>() as? NetflixProTvApplication)?.trimAllCaches()
-            showToast("Memory & catalog cache cleared")
+            refreshStorageSummary()
+            showToast("Memory & internal storage cache cleared")
         }
     }
 

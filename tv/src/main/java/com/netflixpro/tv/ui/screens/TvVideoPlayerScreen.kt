@@ -33,19 +33,10 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ClosedCaption
-import androidx.compose.material.icons.rounded.Forward10
-import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.Hd
-import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Replay10
-import androidx.compose.material.icons.rounded.SkipNext
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -107,6 +98,7 @@ import com.netflixpro.tv.data.model.SourceEngine
 import com.netflixpro.tv.data.remote.NetworkClients
 import com.netflixpro.tv.ui.components.TvActionButton
 import com.netflixpro.tv.ui.components.TvFilterChip
+import com.netflixpro.tv.ui.components.TvIcons
 import com.netflixpro.tv.ui.components.engineBadgeColor
 import com.netflixpro.tv.ui.theme.TvColors
 import kotlinx.coroutines.delay
@@ -716,7 +708,7 @@ fun TvVideoPlayerScreen(
                     modifier = Modifier.padding(horizontal = 24.dp, vertical = 14.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.AspectRatio,
+                        imageVector = TvIcons.AspectRatio,
                         contentDescription = null,
                         tint = TvColors.NetflixRed,
                         modifier = Modifier.size(28.dp)
@@ -783,7 +775,7 @@ fun TvVideoPlayerScreen(
                         if (session.streams.isNotEmpty()) {
                             TvActionButton(
                                 text = "Open Sources (${session.streams.size})",
-                                icon = Icons.Rounded.Tune,
+                                icon = TvIcons.Tune,
                                 isPrimary = true,
                                 onClick = { showDrawer = true }
                             )
@@ -824,7 +816,7 @@ fun TvVideoPlayerScreen(
                     modifier = Modifier.padding(horizontal = 22.dp, vertical = 12.dp)
                 ) {
                     Icon(
-                        imageVector = if (seekIndicatorText?.startsWith("-") == true) Icons.Rounded.Replay10 else Icons.Rounded.Forward10,
+                        imageVector = if (seekIndicatorText?.startsWith("-") == true) TvIcons.Replay10 else TvIcons.Forward10,
                         contentDescription = null,
                         tint = Color.White,
                         modifier = Modifier.size(28.dp)
@@ -1035,17 +1027,17 @@ fun TvVideoPlayerScreen(
                             horizontalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             TvRemoteHint(
-                                icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                icon = if (isPlaying) TvIcons.Pause else Icons.Rounded.PlayArrow,
                                 text = "OK: ${if (isPlaying) "Pause" else "Play"}"
                             )
                             if (!session.isLiveStream) {
                                 TvRemoteHint(
-                                    icon = Icons.Rounded.Forward10,
+                                    icon = TvIcons.Forward10,
                                     text = "◀/▶: ±10s"
                                 )
                             }
                             TvRemoteHint(
-                                icon = Icons.Rounded.AspectRatio,
+                                icon = TvIcons.AspectRatio,
                                 text = "▲ UP: Size (${aspectMode.shortLabel})"
                             )
                             val iptvReadyCount = session.streams.count {
@@ -1057,7 +1049,7 @@ fun TvVideoPlayerScreen(
                                 "▼ DOWN: Sources (${session.streams.size}) • Picture • Audio • CC"
                             }
                             TvRemoteHint(
-                                icon = Icons.Rounded.Tune,
+                                icon = TvIcons.Tune,
                                 text = sourcesHint
                             )
                         }
@@ -1130,7 +1122,7 @@ fun TvVideoPlayerScreen(
                             if (session.nextEpisode != null) {
                                 TvActionButton(
                                     text = "Next Ep",
-                                    icon = Icons.Rounded.SkipNext,
+                                    icon = TvIcons.SkipNext,
                                     isPrimary = false,
                                     onClick = {
                                         showDrawer = false
@@ -1203,7 +1195,7 @@ fun TvVideoPlayerScreen(
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Icon(
-                                                imageVector = Icons.Rounded.AspectRatio,
+                                                imageVector = TvIcons.AspectRatio,
                                                 contentDescription = null,
                                                 tint = TvColors.NetflixRed,
                                                 modifier = Modifier.size(20.dp)
@@ -1251,7 +1243,7 @@ fun TvVideoPlayerScreen(
                                                 modifier = Modifier.weight(1f)
                                             ) {
                                                 Icon(
-                                                    imageVector = Icons.Rounded.Hd,
+                                                    imageVector = TvIcons.Hd,
                                                     contentDescription = null,
                                                     tint = if (decoderBadge == "HW") TvColors.MatchGreen else TvColors.GoldAccent,
                                                     modifier = Modifier.size(28.dp)
@@ -1295,7 +1287,7 @@ fun TvVideoPlayerScreen(
                                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.GraphicEq,
+                                            imageVector = TvIcons.GraphicEq,
                                             contentDescription = null,
                                             tint = TvColors.NetflixRed
                                         )
@@ -1526,7 +1518,7 @@ private fun TvTrackOptionRow(
                 modifier = Modifier.weight(1f)
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.ClosedCaption,
+                    imageVector = TvIcons.ClosedCaption,
                     contentDescription = null,
                     modifier = Modifier.size(20.dp)
                 )
