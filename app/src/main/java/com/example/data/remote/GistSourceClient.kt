@@ -233,7 +233,7 @@ class GistSourceClient(
         val pass = firstNonBlank(obj, "password", "pass", "pwd", "p", "pass_word")
 
         if (xtreamUrl.isNotBlank() && user.isNotBlank() && pass.isNotBlank()) {
-            val cleanUrl = normalizeBaseUrl(xtreamUrl)
+            val cleanUrl = XtreamClient.normalizeBaseUrl(xtreamUrl)
             xtreamOut.add(
                 XtreamAccountConfig(
                     id = "gist_xtream_${xtreamOut.size}_${cleanUrl.hashCode()}_${user.hashCode()}",

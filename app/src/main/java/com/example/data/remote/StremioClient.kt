@@ -11,15 +11,40 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.TimeUnit
 
 /**
- * Stremio Addon protocol client supporting manifest parsing, IMDb-based movie & series
- * stream resolution, proxy header extraction, and catalog fallback browsing.
+ * Stremio Addon protocol client supporting manifest parsing, IMDb/TMDB stream resolution,
+ * strict filtering of non-stream donate/info/externalUrl items and mismatched titles/episodes,
+ * proxy header extraction, and catalog fallback browsing.
  */
 class StremioClient(
     private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 8, readSeconds = 10)
 ) {
+    private val blockedKeywords = listOf(
+        "donate", "donation", "patreon", "ko-fi", "kofi", "buymeacoffee", "buy me a coffee",
+        "paypal", "support us", "support the", "telegram", "discord", "subscribe",
+        "subscription", "premium required", "invalid api", "api key", "unauthorized",
+        "debrid expired", "account expired", "configure", "configuration", "setup addon",
+        "install addon", "rate limit", "too many requests", "maintenance", "announcement",
+        "sponsor", "advertisement", "promo", "trailer", "teaser", "sample video",
+        "no streams", "not found", "error:", "warning:", "notice:", "buy premium",
+        "upgrade to", "click here", "visit our"
+    )
+
+    private val blockedUrlPatterns = listOf(
+        "patreon.com", "ko-fi.com", "buymeacoffee.com", "paypal.com", "paypal.me",
+        "t.me/", "telegram.me", "discord.gg", "discord.com", "youtube.com", "youtu.be",
+        "imdb.com", "themoviedb.org", "github.com", "reddit.com", "twitter.com", "x.com",
+        "facebook.com", "instagram.com", "stremio.com", "/donate", "/configure",
+        "/manifest.json", ".html", ".htm"
+    )
+
+    private val nonVideoExtensions = listOf(
+        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".pdf", ".txt", ".zip", ".rar", ".apk"
+    )
+
+    private val seasonEpisodeRegex = Regex("\\bS(\\d{1,2})\\s*E(\\d{1,2})\\b", RegexOption.IGNORE_CASE)
+
     suspend fun resolveStreams(
         addon: StremioAddonConfig,
         imdbId: String?,
@@ -28,7 +53,10 @@ class StremioClient(
         seasonNumber: Int? = null,
         episodeNumber: Int? = null,
         preferHindi: Boolean = true,
-        originalLanguage: String = ""
+        originalLanguage: String = "",
+        targetTitle: String = "",
+        targetOriginalTitle: String = targetTitle,
+        targetYear: String = ""
     ): List<ResolvedStream> = withContext(Dispatchers.IO) {
         val lookupIds = buildList {
             imdbId?.trim()?.takeIf { it.startsWith("tt") }?.let { add(it) }
@@ -50,16 +78,58 @@ class StremioClient(
                 buildList {
                     for (i in 0 until streamsArr.length()) {
                         val obj = streamsArr.optJSONObject(i) ?: continue
+
+                        // ONLY accept direct playable `url`; never treat browser `externalUrl` (donate/store pages) as a stream
                         val streamUrl = obj.optString("url").trim()
-                            .ifBlank { obj.optString("externalUrl").trim() }
                         if (!streamUrl.startsWith("http://") && !streamUrl.startsWith("https://")) continue
 
                         val namePart = obj.optString("name", "").trim()
-                        val titlePart = obj.optString("title", "").ifBlank { obj.optString("description", "") }.trim()
-                        val combinedLabel = listOf(namePart, titlePart).filter { it.isNotBlank() }.joinToString(" • ")
+                        val titlePart = obj.optString("title", "")
+                            .ifBlank { obj.optString("description", "") }
+                            .trim()
+                        val behaviorHints = obj.optJSONObject("behaviorHints")
+                        val fileName = behaviorHints?.optString("filename", "").orEmpty().trim()
+
+                        // 1. Reject donate / info / promo / error / non-video entries
+                        if (isDonateOrNonStreamItem(namePart, titlePart, fileName, streamUrl)) continue
+
+                        // 2. Reject mismatched season/episode entries for series
+                        if (mediaType == MediaType.SERIES && seasonNumber != null && episodeNumber != null) {
+                            val epProbe = "$titlePart $fileName"
+                            val seMatch = seasonEpisodeRegex.find(epProbe)
+                            if (seMatch != null) {
+                                val parsedS = seMatch.groupValues[1].toIntOrNull()
+                                val parsedE = seMatch.groupValues[2].toIntOrNull()
+                                if (parsedS != null && parsedE != null &&
+                                    (parsedS != seasonNumber || parsedE != episodeNumber)
+                                ) {
+                                    continue
+                                }
+                            }
+                        }
+
+                        // 3. Reject unrelated / mismatched movie or series titles
+                        if (targetTitle.isNotBlank()) {
+                            val releaseLabel = fileName.ifBlank {
+                                titlePart.lineSequence().firstOrNull()?.trim().orEmpty()
+                            }
+                            if (StreamMatcher.isLikelyTitleMismatch(
+                                    candidateReleaseLabel = releaseLabel,
+                                    targetTitle = targetTitle,
+                                    targetOriginalTitle = targetOriginalTitle,
+                                    targetYear = targetYear
+                                )
+                            ) {
+                                continue
+                            }
+                        }
+
+                        val combinedLabel = listOf(namePart, titlePart)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" • ")
 
                         val headers = mutableMapOf<String, String>()
-                        val proxyHeaders = obj.optJSONObject("behaviorHints")
+                        val proxyHeaders = behaviorHints
                             ?.optJSONObject("proxyHeaders")
                             ?.optJSONObject("request")
                         if (proxyHeaders != null) {
@@ -85,11 +155,12 @@ class StremioClient(
                                 url = streamUrl,
                                 engine = SourceEngine.STREMIO,
                                 sourceName = addon.name,
-                                matchScore = 90,
+                                matchScore = 88,
                                 headers = headers,
                                 subtitleUrls = subtitles,
                                 preferHindi = preferHindi,
-                                originalLanguage = originalLanguage
+                                originalLanguage = originalLanguage,
+                                extraMeta = fileName
                             )
                         )
                     }
@@ -99,6 +170,22 @@ class StremioClient(
             if (parsed.isNotEmpty()) return@withContext parsed
         }
         emptyList()
+    }
+
+    private fun isDonateOrNonStreamItem(
+        name: String,
+        title: String,
+        fileName: String,
+        url: String
+    ): Boolean {
+        val textBlob = "$name $title $fileName".lowercase()
+        val urlLower = url.lowercase()
+        val urlPathOnly = urlLower.substringBefore("?").substringBefore("#")
+
+        if (blockedKeywords.any { textBlob.contains(it) }) return true
+        if (blockedUrlPatterns.any { urlLower.contains(it) }) return true
+        if (nonVideoExtensions.any { urlPathOnly.endsWith(it) }) return true
+        return false
     }
 
     suspend fun fetchCatalogItems(

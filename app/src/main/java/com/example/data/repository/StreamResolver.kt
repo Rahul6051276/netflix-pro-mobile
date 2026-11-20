@@ -37,9 +37,10 @@ data class ProgressiveStreamEvent(
 
 /**
  * Parallel / Progressive Multi-Source Stream Resolver.
- * Queries ALL active Stalker Portals (MAC + Device ID), Xtream IPTV accounts (full VOD/Series scan),
- * and Stremio Addons (IMDb / TMDB) concurrently, emitting resolved streams progressively one source
- * at a time so Media Player can start playing immediately and populate its live "Sources" drawer.
+ * Prioritizes active Xtream IPTV accounts first (with full VOD/Series streaming scan + get_vod_info /
+ * get_series_info verification without tripping single-connection IPTV limits), keeps Stalker Portals
+ * running independently in parallel with bounded timeouts so they never block Xtream, and filters
+ * Stremio streams strictly against donate/info/HTML/mismatched items.
  */
 class StreamResolver(
     private val xtreamClient: XtreamClient,
@@ -61,6 +62,31 @@ class StreamResolver(
         val effectiveImdb = imdbId?.takeIf { it.startsWith("tt") } ?: mediaItem.imdbId
         val origLang = mediaItem.originalLanguage
 
+        val xtreamAccounts = buildList {
+            savedSources.filter { it.isEnabled && it.engine == SourceEngine.XTREAM }.forEach { s ->
+                val cleanUrl = XtreamClient.normalizeBaseUrl(s.url)
+                if (cleanUrl.isNotBlank() && s.username.isNotBlank() && s.password.isNotBlank()) {
+                    add(
+                        XtreamAccountConfig(
+                            id = "saved_xtream_${s.id}",
+                            name = s.label.ifBlank { "Xtream IPTV" },
+                            baseUrl = cleanUrl,
+                            username = s.username.trim(),
+                            password = s.password.trim(),
+                            fromGist = false,
+                            enabled = true
+                        )
+                    )
+                }
+            }
+            gistBundle?.xtreamAccounts?.filter { it.enabled }?.forEach { g ->
+                val cleanUrl = XtreamClient.normalizeBaseUrl(g.baseUrl)
+                if (cleanUrl.isNotBlank() && g.username.isNotBlank() && g.password.isNotBlank()) {
+                    add(g.copy(baseUrl = cleanUrl))
+                }
+            }
+        }.distinctBy { "${it.baseUrl.lowercase()}|${it.username.lowercase()}" }.take(8)
+
         val stalkerPortals = buildList {
             savedSources.filter { it.isEnabled && it.engine == SourceEngine.STALKER }.forEach { s ->
                 add(
@@ -79,23 +105,6 @@ class StreamResolver(
             }
             gistBundle?.stalkerPortals?.filter { it.enabled }?.let { addAll(it) }
         }.distinctBy { "${it.portalUrl.lowercase()}|${it.macAddress}|${it.deviceId}" }.take(8)
-
-        val xtreamAccounts = buildList {
-            savedSources.filter { it.isEnabled && it.engine == SourceEngine.XTREAM }.forEach { s ->
-                add(
-                    XtreamAccountConfig(
-                        id = "saved_xtream_${s.id}",
-                        name = s.label.ifBlank { "Xtream IPTV" },
-                        baseUrl = s.url.trim().trimEnd('/'),
-                        username = s.username.trim(),
-                        password = s.password.trim(),
-                        fromGist = false,
-                        enabled = true
-                    )
-                )
-            }
-            gistBundle?.xtreamAccounts?.filter { it.enabled }?.let { addAll(it) }
-        }.distinctBy { "${it.baseUrl.lowercase()}|${it.username}" }.take(8)
 
         val stremioAddons = buildList {
             savedSources.filter { it.isEnabled && it.engine == SourceEngine.STREMIO }.forEach { s ->
@@ -122,8 +131,8 @@ class StreamResolver(
         val stremioEligible = !effectiveImdb.isNullOrBlank() || (mediaItem.tmdbId != null && mediaItem.tmdbId > 0)
 
         val totalTasks = (if (hasDirectSource) 1 else 0) +
-            stalkerPortals.size +
             xtreamAccounts.size +
+            stalkerPortals.size +
             (if (stremioEligible) stremioAddons.size else 0)
 
         if (totalTasks == 0) {
@@ -143,25 +152,60 @@ class StreamResolver(
             ProgressiveStreamEvent(
                 completedSources = 0,
                 totalSources = totalTasks,
-                statusMessage = "Scanning $totalTasks active source(s) (Stalker • Xtream • Stremio)…"
+                statusMessage = "Scanning $totalTasks active source(s) (Xtream • Stalker • Stremio)…"
             )
         )
 
-        suspend fun verifyTopAndEmit(sourceLabel: String, rawStreams: List<ResolvedStream>) {
+        suspend fun verifyAndEmit(
+            sourceLabel: String,
+            engine: SourceEngine,
+            rawStreams: List<ResolvedStream>
+        ) {
             val verified = if (rawStreams.isEmpty()) {
                 emptyList()
             } else {
-                val sorted = sortStreams(rawStreams.distinctBy { it.url }, preferHindi)
-                val head = sorted.take(2)
-                val tail = sorted.drop(2)
-                val probedHead = head.map { stream ->
-                    async {
-                        val ok = withTimeoutOrNull(2500L) { probeStreamReachable(stream) } ?: false
-                        stream.copy(isVerifiedReachable = ok)
+                val uniqueSorted = sortStreams(rawStreams.distinctBy { it.url }, preferHindi)
+                when (engine) {
+                    // Xtream streams are already validated via player_api.php (get_vod_info / get_series_info);
+                    // avoid opening concurrent video sockets that can trip max_connections = 1 IPTV limits.
+                    SourceEngine.XTREAM -> uniqueSorted
+
+                    // Stremio streams: probe top candidates and DROP dead/HTML/donate/error endpoints
+                    SourceEngine.STREMIO -> {
+                        val head = uniqueSorted.take(3)
+                        val tail = uniqueSorted.drop(3)
+                        val probedHead = head.map { stream ->
+                            async {
+                                val probeResult = withTimeoutOrNull(2500L) { probeStreamStatus(stream) }
+                                    ?: ProbeOutcome.UNKNOWN
+                                stream to probeResult
+                            }
+                        }.awaitAll().mapNotNull { (stream, outcome) ->
+                            when (outcome) {
+                                ProbeOutcome.PLAYABLE -> stream.copy(isVerifiedReachable = true)
+                                ProbeOutcome.REJECTED -> null // Drop HTML error/donate pages & 404/403/410
+                                ProbeOutcome.UNKNOWN -> stream
+                            }
+                        }
+                        sortStreams(probedHead + tail, preferHindi)
                     }
-                }.awaitAll()
-                sortStreams(probedHead + tail, preferHindi)
+
+                    // Stalker & Cloud direct links: lightweight top-1 probe
+                    else -> {
+                        val head = uniqueSorted.take(1)
+                        val tail = uniqueSorted.drop(1)
+                        val probedHead = head.map { stream ->
+                            async {
+                                val outcome = withTimeoutOrNull(2500L) { probeStreamStatus(stream) }
+                                    ?: ProbeOutcome.UNKNOWN
+                                stream.copy(isVerifiedReachable = outcome == ProbeOutcome.PLAYABLE)
+                            }
+                        }.awaitAll()
+                        sortStreams(probedHead + tail, preferHindi)
+                    }
+                }
             }
+
             val done = completedCounter.incrementAndGet()
             val msg = if (verified.isNotEmpty()) {
                 "Found ${verified.size} stream(s) on $sourceLabel ($done/$totalTasks)"
@@ -200,8 +244,8 @@ class StreamResolver(
                     headers = mediaItem.directHeaders,
                     preferHindi = preferHindi,
                     originalLanguage = origLang
-                ).copy(priorityScore = 1700)
-                verifyTopAndEmit("Direct Source", listOf(direct))
+                ).copy(priorityScore = 1700, isVerifiedReachable = true)
+                verifyAndEmit("Direct Source", engine, listOf(direct))
             })
         } else if (hasDirectStalkerCmd) {
             jobs.add(launch {
@@ -223,35 +267,14 @@ class StreamResolver(
                         originalLanguage = origLang
                     )?.let { listOf(it.copy(priorityScore = 1700)) } ?: emptyList()
                 }.orEmpty()
-                verifyTopAndEmit("Stalker Direct", resolved)
+                verifyAndEmit("Stalker Direct", SourceEngine.STALKER, resolved)
             })
         }
 
-        // 2. Parallel Stalker Portals (MAC + Device ID)
-        stalkerPortals.forEach { portal ->
-            jobs.add(launch {
-                val found = withTimeoutOrNull(12_000L) {
-                    stalkerClient.resolveStreams(
-                        portal = portal,
-                        title = mediaItem.title,
-                        originalTitle = mediaItem.originalTitle,
-                        releaseYear = mediaItem.releaseYear,
-                        tmdbId = mediaItem.tmdbId,
-                        mediaType = mediaItem.mediaType,
-                        seasonNumber = seasonNum,
-                        episodeNumber = episodeNum,
-                        preferHindi = preferHindi,
-                        originalLanguage = origLang
-                    )
-                }.orEmpty()
-                verifyTopAndEmit(portal.name, found)
-            })
-        }
-
-        // 3. Parallel Xtream IPTV Servers (full VOD/Series streaming scan)
+        // 2. Parallel Xtream IPTV Servers FIRST (generous 28s timeout for large VOD/Series catalogs like livebox.pro)
         xtreamAccounts.forEach { account ->
             jobs.add(launch {
-                val found = withTimeoutOrNull(14_000L) {
+                val found = withTimeoutOrNull(28_000L) {
                     if (mediaItem.mediaType == MediaType.SERIES && seasonNum != null && episodeNum != null) {
                         xtreamClient.resolveSeriesEpisodeStreams(
                             account = account,
@@ -276,11 +299,32 @@ class StreamResolver(
                         )
                     }
                 }.orEmpty()
-                verifyTopAndEmit(account.name, found)
+                verifyAndEmit(account.name, SourceEngine.XTREAM, found)
             })
         }
 
-        // 4. Parallel Stremio Addons (IMDb / TMDB)
+        // 3. Parallel Stalker Portals (MAC + Device ID) — bounded 10s timeout so Stalker never blocks Xtream
+        stalkerPortals.forEach { portal ->
+            jobs.add(launch {
+                val found = withTimeoutOrNull(10_000L) {
+                    stalkerClient.resolveStreams(
+                        portal = portal,
+                        title = mediaItem.title,
+                        originalTitle = mediaItem.originalTitle,
+                        releaseYear = mediaItem.releaseYear,
+                        tmdbId = mediaItem.tmdbId,
+                        mediaType = mediaItem.mediaType,
+                        seasonNumber = seasonNum,
+                        episodeNumber = episodeNum,
+                        preferHindi = preferHindi,
+                        originalLanguage = origLang
+                    )
+                }.orEmpty()
+                verifyAndEmit(portal.name, SourceEngine.STALKER, found)
+            })
+        }
+
+        // 4. Parallel Stremio Addons (IMDb / TMDB) with strict donate/info/title mismatch filtering
         if (stremioEligible) {
             stremioAddons.forEach { addon ->
                 jobs.add(launch {
@@ -293,10 +337,13 @@ class StreamResolver(
                             seasonNumber = seasonNum,
                             episodeNumber = episodeNum,
                             preferHindi = preferHindi,
-                            originalLanguage = origLang
+                            originalLanguage = origLang,
+                            targetTitle = mediaItem.title,
+                            targetOriginalTitle = mediaItem.originalTitle,
+                            targetYear = mediaItem.releaseYear
                         )
                     }.orEmpty()
-                    verifyTopAndEmit(addon.name, found)
+                    verifyAndEmit(addon.name, SourceEngine.STREMIO, found)
                 })
             }
         }
@@ -337,7 +384,9 @@ class StreamResolver(
         return sortStreams(collected.distinctBy { it.url }, preferHindi)
     }
 
-    private suspend fun probeStreamReachable(stream: ResolvedStream): Boolean = withContext(Dispatchers.IO) {
+    private enum class ProbeOutcome { PLAYABLE, REJECTED, UNKNOWN }
+
+    private suspend fun probeStreamStatus(stream: ResolvedStream): ProbeOutcome = withContext(Dispatchers.IO) {
         runCatching {
             val reqBuilder = Request.Builder()
                 .url(stream.url)
@@ -352,18 +401,24 @@ class StreamResolver(
             probeClient.newCall(reqBuilder.build()).execute().use { resp ->
                 val code = resp.code
                 val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                val isHtmlErrorPage = contentType.contains("text/html") && !stream.url.contains(".m3u8", true)
-                (code in 200..299 || code == 206) && !isHtmlErrorPage
+                val isHtmlOrJson = (contentType.contains("text/html") || contentType.contains("application/json")) &&
+                    !stream.url.contains(".m3u8", true)
+                when {
+                    isHtmlOrJson -> ProbeOutcome.REJECTED
+                    code in setOf(401, 403, 404, 410, 451) -> ProbeOutcome.REJECTED
+                    code in 200..299 || code == 206 -> ProbeOutcome.PLAYABLE
+                    else -> ProbeOutcome.UNKNOWN
+                }
             }
-        }.getOrDefault(false)
+        }.getOrDefault(ProbeOutcome.UNKNOWN)
     }
 
     companion object {
         fun sortStreams(streams: List<ResolvedStream>, preferHindi: Boolean): List<ResolvedStream> {
             return streams.sortedWith(
-                compareByDescending<ResolvedStream> { it.isVerifiedReachable }
-                    .thenByDescending { if (preferHindi) it.isHindiPriority else false }
-                    .thenByDescending { it.engine == SourceEngine.STALKER || it.engine == SourceEngine.XTREAM }
+                compareByDescending<ResolvedStream> { if (preferHindi) it.isHindiPriority else false }
+                    .thenByDescending { it.engine == SourceEngine.XTREAM || it.engine == SourceEngine.STALKER }
+                    .thenByDescending { it.isVerifiedReachable }
                     .thenByDescending { it.priorityScore }
             )
         }

@@ -798,7 +798,9 @@ private fun SourceEditorDialog(
                         validationError = "MAC Address is required for Stalker Portal."
                         return@Button
                     }
-                    val normalizedUrl = if (cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
+                    val normalizedUrl = if (engine == SourceEngine.XTREAM) {
+                        com.example.data.remote.XtreamClient.normalizeBaseUrl(cleanUrl)
+                    } else if (cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
                         cleanUrl
                     } else {
                         "http://$cleanUrl"

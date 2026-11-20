@@ -499,17 +499,28 @@ class NetflixProRepository(
         val gist = if (prefs.gistEnabled) syncGistBundle(forceRefresh = false) else null
         val savedSources = appDao.getEnabledSavedSources()
 
-        val resolvedImdb = imdbId?.takeIf { it.startsWith("tt") }
+        var effectiveItem = mediaItem
+        var resolvedImdb = imdbId?.takeIf { it.startsWith("tt") }
             ?: mediaItem.imdbId?.takeIf { it.startsWith("tt") }
-            ?: if (mediaItem.tmdbId != null && TmdbConfig.isConfigured) {
-                emit(ProgressiveStreamEvent(statusMessage = "Fetching TMDB / IMDb metadata…"))
-                tmdbClient.fetchDetails(mediaItem).imdbId
-            } else {
-                null
-            }
+
+        val needsTmdbMetadata = (resolvedImdb == null || effectiveItem.originalLanguage.isBlank()) &&
+            effectiveItem.tmdbId != null &&
+            TmdbConfig.isConfigured
+
+        if (needsTmdbMetadata) {
+            emit(ProgressiveStreamEvent(statusMessage = "Fetching TMDB / IMDb metadata…"))
+            val details = tmdbClient.fetchDetails(effectiveItem)
+            resolvedImdb = resolvedImdb ?: details.imdbId?.takeIf { it.startsWith("tt") }
+            effectiveItem = effectiveItem.copy(
+                imdbId = resolvedImdb ?: effectiveItem.imdbId,
+                originalTitle = details.item.originalTitle.ifBlank { effectiveItem.originalTitle },
+                originalLanguage = details.item.originalLanguage.ifBlank { effectiveItem.originalLanguage },
+                releaseYear = effectiveItem.releaseYear.ifBlank { details.item.releaseYear }
+            )
+        }
 
         streamResolver.resolveStreamsProgressively(
-            mediaItem = mediaItem,
+            mediaItem = effectiveItem,
             imdbId = resolvedImdb,
             episode = episode,
             gistBundle = gist,
