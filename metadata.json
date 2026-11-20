@@ -1,0 +1,6 @@
+{
+  "name": "Netflix Pro",
+  "description": "Dedicated Android Mobile streaming application with Netflix Pro dark UI, TMDB catalog with soap filter and caching, auto stream resolver, full-featured Media3 ExoPlayer, and Gist, Xtream IPTV, Stalker Portal, and Stremio addon support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

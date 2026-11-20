@@ -1,0 +1,629 @@
+package com.example.data.repository
+
+import com.example.data.local.AppDao
+import com.example.data.local.AppPreferences
+import com.example.data.local.ContinueWatchingEntity
+import com.example.data.local.SavedSourceEntity
+import com.example.data.local.SettingsDataStore
+import com.example.data.local.WatchlistEntity
+import com.example.data.model.CatalogRow
+import com.example.data.model.ContinueWatchingItem
+import com.example.data.model.EpisodeInfo
+import com.example.data.model.GenreCategory
+import com.example.data.model.GistProviderBundle
+import com.example.data.model.MediaDetails
+import com.example.data.model.MediaItem
+import com.example.data.model.MediaType
+import com.example.data.model.OttPlatform
+import com.example.data.model.ResolvedStream
+import com.example.data.model.SortOption
+import com.example.data.model.SourceEngine
+import com.example.data.model.StalkerPortalConfig
+import com.example.data.model.StremioAddonConfig
+import com.example.data.model.XtreamAccountConfig
+import com.example.data.remote.GistSourceClient
+import com.example.data.remote.StalkerClient
+import com.example.data.remote.StremioClient
+import com.example.data.remote.TmdbClient
+import com.example.data.remote.TmdbConfig
+import com.example.data.remote.XtreamClient
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withTimeoutOrNull
+
+data class HomeFeedData(
+    val heroItems: List<MediaItem>,
+    val previewItems: List<MediaItem>,
+    val rows: List<CatalogRow>,
+    val tmdbConfigured: Boolean,
+    val usingSourceFallback: Boolean,
+    val activeSourceCount: Int
+)
+
+class NetflixProRepository(
+    private val appDao: AppDao,
+    private val settingsStore: SettingsDataStore,
+    private val tmdbClient: TmdbClient,
+    private val gistClient: GistSourceClient,
+    private val xtreamClient: XtreamClient,
+    private val stalkerClient: StalkerClient,
+    private val stremioClient: StremioClient,
+    private val streamResolver: StreamResolver
+) {
+    @Volatile
+    private var cachedGistBundle: GistProviderBundle? = null
+
+    val preferencesFlow: Flow<AppPreferences> = settingsStore.preferencesFlow
+
+    val watchlistFlow: Flow<List<MediaItem>> = appDao.observeWatchlist().map { list ->
+        list.map { it.toMediaItem() }
+    }
+
+    val continueWatchingFlow: Flow<List<ContinueWatchingItem>> = appDao.observeContinueWatching().map { list ->
+        list.map { it.toContinueWatchingItem() }
+    }
+
+    val savedSourcesFlow: Flow<List<SavedSourceEntity>> = appDao.observeSavedSources()
+
+    suspend fun syncGistBundle(forceRefresh: Boolean = false): GistProviderBundle {
+        val prefs = settingsStore.currentPreferences()
+        if (!prefs.gistEnabled) {
+            return GistProviderBundle(gistUrl = prefs.gistUrl, error = "Gist source disabled")
+        }
+        val existing = cachedGistBundle
+        if (!forceRefresh && existing != null && existing.gistUrl == prefs.gistUrl && existing.error == null) {
+            return existing
+        }
+        val fetched = gistClient.fetchBundle(prefs.gistUrl)
+        if (fetched.error == null || existing == null) {
+            cachedGistBundle = fetched
+        }
+        return fetched
+    }
+
+    suspend fun loadHomeFeed(): HomeFeedData = coroutineScope {
+        val prefs = settingsStore.currentPreferences()
+        val savedSources = appDao.getEnabledSavedSources()
+        val gistDeferred = async {
+            if (prefs.gistEnabled) syncGistBundle(forceRefresh = false) else null
+        }
+
+        val tmdbReady = TmdbConfig.isConfigured
+        if (tmdbReady) {
+            val bollywoodLatestJob = async { tmdbClient.fetchBollywoodLatestMovies() }
+            val southLatestJob = async { tmdbClient.fetchSouthLatestMovies() }
+            val hollywoodLatestJob = async { tmdbClient.fetchHollywoodLatestMovies() }
+            val actionAdventureJob = async { tmdbClient.fetchActionAdventureMix() }
+            val thrillerSuspenseJob = async { tmdbClient.fetchThrillerSuspenseMix() }
+            val crimeMysteryJob = async { tmdbClient.fetchCrimeMysteryMix(prefs.filterDailySoaps) }
+            val netflixJob = async {
+                tmdbClient.discoverByOttPlatform(8, "IN", SortOption.POPULAR, prefs.filterDailySoaps)
+            }
+            val primeJob = async {
+                tmdbClient.discoverByOttPlatform(119, "IN", SortOption.POPULAR, prefs.filterDailySoaps)
+            }
+            val hindiWebSeriesJob = async { tmdbClient.fetchTrendingHindiWebSeries(prefs.filterDailySoaps) }
+            val hotstarJob = async {
+                tmdbClient.discoverByOttPlatform(122, "IN", SortOption.POPULAR, prefs.filterDailySoaps)
+            }
+            val jioCinemaJob = async {
+                tmdbClient.discoverByOttPlatform(220, "IN", SortOption.POPULAR, prefs.filterDailySoaps)
+            }
+            val sonyLivJob = async {
+                tmdbClient.discoverByOttPlatform(237, "IN", SortOption.POPULAR, prefs.filterDailySoaps)
+            }
+            val zee5Job = async {
+                tmdbClient.discoverByOttPlatform(232, "IN", SortOption.POPULAR, prefs.filterDailySoaps)
+            }
+            val appleTvJob = async {
+                tmdbClient.discoverByOttPlatform(350, "IN", SortOption.POPULAR, prefs.filterDailySoaps)
+            }
+            val maxHboJob = async {
+                tmdbClient.discoverByOttPlatform(1899, "US", SortOption.POPULAR, prefs.filterDailySoaps)
+            }
+
+            val bollywoodLatest = bollywoodLatestJob.await()
+            val southLatest = southLatestJob.await()
+            val hollywoodLatest = hollywoodLatestJob.await()
+            val actionAdventure = actionAdventureJob.await()
+            val thrillerSuspense = thrillerSuspenseJob.await()
+            val crimeMystery = crimeMysteryJob.await()
+            val netflixHits = netflixJob.await()
+            val primeHits = primeJob.await()
+            val hindiWebSeries = hindiWebSeriesJob.await()
+            val hotstarHits = hotstarJob.await()
+            val jioCinemaHits = jioCinemaJob.await()
+            val sonyLivHits = sonyLivJob.await()
+            val zee5Hits = zee5Job.await()
+            val appleTvHits = appleTvJob.await()
+            val maxHboHits = maxHboJob.await()
+            val gist = gistDeferred.await()
+
+            val rows = buildList {
+                if (bollywoodLatest.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "bollywood_latest",
+                            title = "Bollywood Latest Movies",
+                            items = bollywoodLatest,
+                            style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
+                            eyebrow = "FRESH IN CINEMAS & OTT",
+                            showNewBadge = true
+                        )
+                    )
+                }
+                if (southLatest.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "south_latest",
+                            title = "South Latest Movies (Hindi Dubbed)",
+                            items = southLatest,
+                            style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
+                            eyebrow = "PAN-INDIA BLOCKBUSTERS",
+                            showNewBadge = true
+                        )
+                    )
+                }
+                if (hollywoodLatest.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "hollywood_latest",
+                            title = "English / Hollywood Latest Movies",
+                            items = hollywoodLatest,
+                            style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
+                            eyebrow = "GLOBAL PREMIERES",
+                            showNewBadge = true
+                        )
+                    )
+                }
+                if (actionAdventure.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "action_adventure_mix",
+                            title = "Action & Adventure (Bollywood • South • English)",
+                            items = actionAdventure,
+                            style = com.example.data.model.CatalogRowStyle.CINEMA_WIDE,
+                            eyebrow = "HIGH-OCTANE COLLECTION"
+                        )
+                    )
+                }
+                if (thrillerSuspense.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "thriller_suspense_mix",
+                            title = "Thriller & Suspense (Bollywood • South • English)",
+                            items = thrillerSuspense,
+                            style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
+                            eyebrow = "EDGE OF YOUR SEAT"
+                        )
+                    )
+                }
+                if (crimeMystery.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "crime_mystery_mix",
+                            title = "Crime & Mystery Suspense (Latest Mix)",
+                            items = crimeMystery,
+                            style = com.example.data.model.CatalogRowStyle.CINEMA_WIDE,
+                            eyebrow = "DARK & GRIPPING"
+                        )
+                    )
+                }
+                if (netflixHits.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "ott_netflix",
+                            title = "Latest Netflix Blockbusters",
+                            items = netflixHits,
+                            style = com.example.data.model.CatalogRowStyle.SPOTLIGHT_TALL,
+                            eyebrow = "NETFLIX ORIGINALS & HITS",
+                            showNewBadge = true
+                        )
+                    )
+                }
+                if (primeHits.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "ott_prime",
+                            title = "Amazon Prime Video Hits",
+                            items = primeHits,
+                            style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
+                            eyebrow = "PRIME ORIGINALS & MOVIES"
+                        )
+                    )
+                }
+                if (hindiWebSeries.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "trending_hindi_series",
+                            title = "Trending Hindi Web Series",
+                            items = hindiWebSeries,
+                            style = com.example.data.model.CatalogRowStyle.TOP_10_NUMBERED,
+                            eyebrow = "TOP 10 SERIES IN INDIA TODAY"
+                        )
+                    )
+                }
+                if (hotstarHits.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "ott_hotstar",
+                            title = "Disney+ Hotstar Specials",
+                            items = hotstarHits,
+                            style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
+                            eyebrow = "HOTSTAR SPECIALS"
+                        )
+                    )
+                }
+                if (jioCinemaHits.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "ott_jiocinema",
+                            title = "JioCinema Hits",
+                            items = jioCinemaHits,
+                            style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
+                            eyebrow = "JIOCINEMA EXCLUSIVE"
+                        )
+                    )
+                }
+                if (sonyLivHits.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "ott_sonyliv",
+                            title = "SonyLIV Originals",
+                            items = sonyLivHits,
+                            style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
+                            eyebrow = "CRITICALLY ACCLAIMED"
+                        )
+                    )
+                }
+                if (zee5Hits.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "ott_zee5",
+                            title = "ZEE5 Hits",
+                            items = zee5Hits,
+                            style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
+                            eyebrow = "ZEE5 ORIGINALS"
+                        )
+                    )
+                }
+                if (appleTvHits.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "ott_appletv",
+                            title = "Apple TV+ Originals",
+                            items = appleTvHits,
+                            style = com.example.data.model.CatalogRowStyle.CINEMA_WIDE,
+                            eyebrow = "PRESTIGE CINEMA"
+                        )
+                    )
+                }
+                if (maxHboHits.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "ott_max",
+                            title = "Max / HBO Originals",
+                            items = maxHboHits,
+                            style = com.example.data.model.CatalogRowStyle.SPOTLIGHT_TALL,
+                            eyebrow = "HBO SIGNATURE SERIES"
+                        )
+                    )
+                }
+            }
+
+            if (rows.isNotEmpty()) {
+                val hero = (bollywoodLatest.take(3) + southLatest.take(2) + hollywoodLatest.take(2) + netflixHits.take(2))
+                    .filter { it.backdropUrl != null }
+                    .distinctBy { it.id }
+                    .take(7)
+                    .ifEmpty { rows.first().items.take(6) }
+
+                val previews = (bollywoodLatest.take(4) + southLatest.take(4) + hindiWebSeries.take(4) + hollywoodLatest.take(4))
+                    .distinctBy { it.id }
+                    .take(12)
+
+                return@coroutineScope HomeFeedData(
+                    heroItems = hero,
+                    previewItems = previews,
+                    rows = rows,
+                    tmdbConfigured = true,
+                    usingSourceFallback = false,
+                    activeSourceCount = savedSources.size + (gist?.totalCount ?: 0)
+                )
+            }
+        }
+
+        // Safe empty TMDB_API_KEY (or network failure) fallback: build catalog from active Gist + Individual sources
+        val gist = gistDeferred.await()
+        val fallbackRows = loadSourceFallbackCatalog(gist, savedSources)
+        val allFallbackItems = fallbackRows.flatMap { it.items }.distinctBy { it.id }
+
+        HomeFeedData(
+            heroItems = allFallbackItems.take(6),
+            previewItems = allFallbackItems.take(10),
+            rows = fallbackRows,
+            tmdbConfigured = tmdbReady,
+            usingSourceFallback = true,
+            activeSourceCount = savedSources.size + (gist?.totalCount ?: 0)
+        )
+    }
+
+    private suspend fun loadSourceFallbackCatalog(
+        gist: GistProviderBundle?,
+        savedSources: List<SavedSourceEntity>
+    ): List<CatalogRow> = coroutineScope {
+        val xtreamList = buildList {
+            savedSources.filter { it.engine == SourceEngine.XTREAM }.forEach {
+                add(XtreamAccountConfig("s_${it.id}", it.label, it.url, it.username, it.password))
+            }
+            gist?.xtreamAccounts?.let { addAll(it) }
+        }.distinctBy { "${it.baseUrl}|${it.username}" }.take(3)
+
+        val stalkerList = buildList {
+            savedSources.filter { it.engine == SourceEngine.STALKER }.forEach {
+                add(
+                    StalkerPortalConfig(
+                        id = "s_${it.id}",
+                        name = it.label,
+                        portalUrl = it.url,
+                        macAddress = it.macAddress,
+                        deviceId = it.deviceId,
+                        deviceId2 = it.deviceId2,
+                        serialNumber = it.serialNumber
+                    )
+                )
+            }
+            gist?.stalkerPortals?.let { addAll(it) }
+        }.distinctBy { "${it.portalUrl}|${it.macAddress}|${it.deviceId}" }.take(2)
+
+        val stremioList = buildList {
+            savedSources.filter { it.engine == SourceEngine.STREMIO }.forEach {
+                add(StremioAddonConfig("s_${it.id}", it.label, it.url))
+            }
+            gist?.stremioAddons?.let { addAll(it) }
+        }.distinctBy { it.manifestUrl }.take(3)
+
+        val jobs = mutableListOf<kotlinx.coroutines.Deferred<CatalogRow?>>()
+
+        xtreamList.forEach { acc ->
+            jobs.add(async {
+                val items = withTimeoutOrNull(8500L) { xtreamClient.fetchCatalogItems(acc, 18) }.orEmpty()
+                if (items.isNotEmpty()) CatalogRow("src_xt_${acc.id}", "Xtream • ${acc.name}", items) else null
+            })
+        }
+        stalkerList.forEach { portal ->
+            jobs.add(async {
+                val items = withTimeoutOrNull(8500L) { stalkerClient.fetchCatalogItems(portal, 18) }.orEmpty()
+                if (items.isNotEmpty()) CatalogRow("src_st_${portal.id}", "Stalker • ${portal.name}", items) else null
+            })
+        }
+        stremioList.forEach { addon ->
+            jobs.add(async {
+                val items = withTimeoutOrNull(8500L) { stremioClient.fetchCatalogItems(addon, 18) }.orEmpty()
+                if (items.isNotEmpty()) CatalogRow("src_sm_${addon.id}", "Stremio • ${addon.name}", items) else null
+            })
+        }
+
+        val fetchedRows = jobs.awaitAll().filterNotNull()
+        val movies = fetchedRows.flatMap { it.items }.filter { it.mediaType == MediaType.MOVIE }.distinctBy { it.id }
+        val series = fetchedRows.flatMap { it.items }.filter { it.mediaType == MediaType.SERIES }.distinctBy { it.id }
+
+        buildList {
+            if (movies.isNotEmpty()) add(CatalogRow("fallback_movies", "Movies From Active Sources", movies))
+            if (series.isNotEmpty()) add(CatalogRow("fallback_series", "Series From Active Sources", series))
+            addAll(fetchedRows)
+        }.distinctBy { it.id }
+    }
+
+    suspend fun searchCatalog(query: String, currentFeedItems: List<MediaItem>): List<MediaItem> = coroutineScope {
+        val prefs = settingsStore.currentPreferences()
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return@coroutineScope emptyList()
+
+        val tmdbResults = if (TmdbConfig.isConfigured) {
+            tmdbClient.searchMulti(trimmed, prefs.filterDailySoaps)
+        } else {
+            emptyList()
+        }
+
+        val localMatches = currentFeedItems.filter {
+            it.title.contains(trimmed, ignoreCase = true) ||
+                it.originalTitle.contains(trimmed, ignoreCase = true)
+        }
+
+        (tmdbResults + localMatches).distinctBy { it.id }
+    }
+
+    suspend fun discoverByOtt(platform: OttPlatform, sortOption: SortOption): List<MediaItem> {
+        val prefs = settingsStore.currentPreferences()
+        return tmdbClient.discoverByOttPlatform(
+            providerId = platform.id,
+            region = platform.region,
+            sortOption = sortOption,
+            filterSoaps = prefs.filterDailySoaps
+        )
+    }
+
+    suspend fun discoverByGenre(genre: GenreCategory, sortOption: SortOption): List<MediaItem> {
+        val prefs = settingsStore.currentPreferences()
+        return tmdbClient.discoverByGenre(
+            movieGenreId = genre.id,
+            tvGenreId = genre.tvGenreId,
+            sortOption = sortOption,
+            filterSoaps = prefs.filterDailySoaps
+        )
+    }
+
+    suspend fun fetchDetails(item: MediaItem): MediaDetails {
+        // Handle direct Xtream series cleanly even without TMDB
+        if (item.mediaType == MediaType.SERIES &&
+            item.sourceTag == "XTREAM" &&
+            !item.directXtreamUrl.isNullOrBlank() &&
+            !item.directXtreamUser.isNullOrBlank() &&
+            !item.directXtreamPass.isNullOrBlank() &&
+            !item.directStreamId.isNullOrBlank()
+        ) {
+            val acc = XtreamAccountConfig(
+                id = item.directSourceId ?: "direct_xtream",
+                name = "Xtream IPTV",
+                baseUrl = item.directXtreamUrl,
+                username = item.directXtreamUser,
+                password = item.directXtreamPass
+            )
+            val (seasons, episodesBySeason) = xtreamClient.fetchSeriesSeasonsAndEpisodes(acc, item.directStreamId)
+            return MediaDetails(
+                item = item,
+                seasons = seasons,
+                directEpisodesBySeason = episodesBySeason
+            )
+        }
+
+        return tmdbClient.fetchDetails(item)
+    }
+
+    suspend fun fetchEpisodes(details: MediaDetails, seasonNumber: Int): List<EpisodeInfo> {
+        details.directEpisodesBySeason[seasonNumber]?.let { return it }
+        val tmdbId = details.item.tmdbId ?: return emptyList()
+        return tmdbClient.fetchSeasonEpisodes(tmdbId, seasonNumber)
+    }
+
+    suspend fun resolveStreamsForPlayback(
+        mediaItem: MediaItem,
+        imdbId: String?,
+        episode: EpisodeInfo?,
+        onStatusUpdate: (String) -> Unit
+    ): List<ResolvedStream> {
+        val prefs = settingsStore.currentPreferences()
+        val gist = if (prefs.gistEnabled) syncGistBundle(forceRefresh = false) else null
+        val savedSources = appDao.getEnabledSavedSources()
+
+        // Ensure IMDb ID is fetched from TMDB if missing on a TMDB item
+        val resolvedImdb = imdbId?.takeIf { it.startsWith("tt") }
+            ?: mediaItem.imdbId?.takeIf { it.startsWith("tt") }
+            ?: if (mediaItem.tmdbId != null && TmdbConfig.isConfigured) {
+                onStatusUpdate("Fetching metadata & IMDb ID…")
+                tmdbClient.fetchDetails(mediaItem).imdbId
+            } else {
+                null
+            }
+
+        return streamResolver.resolveAllStreams(
+            mediaItem = mediaItem,
+            imdbId = resolvedImdb,
+            episode = episode,
+            gistBundle = gist,
+            savedSources = savedSources,
+            preferHindi = prefs.preferHindiAudio,
+            onStatusUpdate = onStatusUpdate
+        )
+    }
+
+    // Watchlist operations
+    suspend fun toggleWatchlist(item: MediaItem): Boolean {
+        val exists = appDao.isInWatchlist(item.id)
+        if (exists) {
+            appDao.removeFromWatchlist(item.id)
+            return false
+        } else {
+            appDao.upsertWatchlist(WatchlistEntity.fromMediaItem(item))
+            return true
+        }
+    }
+
+    // Continue Watching operations
+    suspend fun savePlaybackProgress(
+        item: MediaItem,
+        positionMs: Long,
+        durationMs: Long,
+        seasonNumber: Int?,
+        episodeNumber: Int?,
+        episodeTitle: String?
+    ) {
+        if (positionMs < 5_000L) return
+        if (durationMs > 0 && positionMs >= durationMs - 20_000L) {
+            appDao.removeContinueWatching(item.id)
+            return
+        }
+        appDao.upsertContinueWatching(
+            ContinueWatchingEntity(
+                id = item.id,
+                tmdbId = item.tmdbId,
+                imdbId = item.imdbId,
+                title = item.title,
+                overview = item.overview,
+                posterUrl = item.posterUrl,
+                backdropUrl = item.backdropUrl,
+                releaseYear = item.releaseYear,
+                rating = item.rating,
+                mediaType = item.mediaType.apiValue,
+                sourceTag = item.sourceTag,
+                directStreamUrl = item.directStreamUrl,
+                directStreamId = item.directStreamId,
+                directExtension = item.directExtension,
+                directPortalUrl = item.directPortalUrl,
+                directMac = item.directMac,
+                directXtreamUrl = item.directXtreamUrl,
+                directXtreamUser = item.directXtreamUser,
+                directXtreamPass = item.directXtreamPass,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber,
+                episodeTitle = episodeTitle,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun getSavedPositionMs(mediaId: String): Long =
+        appDao.getContinueWatchingById(mediaId)?.positionMs ?: 0L
+
+    suspend fun removeContinueWatching(mediaId: String) =
+        appDao.removeContinueWatching(mediaId)
+
+    // Settings & Individual Sources operations
+    suspend fun saveGistUrl(url: String): GistProviderBundle {
+        settingsStore.saveGistUrl(url)
+        cachedGistBundle = null
+        return syncGistBundle(forceRefresh = true)
+    }
+
+    suspend fun resetGistUrl(): GistProviderBundle {
+        settingsStore.resetGistUrl()
+        cachedGistBundle = null
+        return syncGistBundle(forceRefresh = true)
+    }
+
+    suspend fun setGistEnabled(enabled: Boolean) {
+        settingsStore.setGistEnabled(enabled)
+        if (!enabled) cachedGistBundle = null
+    }
+
+    suspend fun setFilterDailySoaps(enabled: Boolean) {
+        settingsStore.setFilterDailySoaps(enabled)
+        appDao.clearCatalogCache()
+    }
+
+    suspend fun setPreferHindiAudio(enabled: Boolean) {
+        settingsStore.setPreferHindiAudio(enabled)
+    }
+
+    suspend fun saveIndividualSource(entity: SavedSourceEntity) {
+        if (entity.id == 0L) {
+            appDao.insertSavedSource(entity)
+        } else {
+            appDao.updateSavedSource(entity)
+        }
+    }
+
+    suspend fun setSourceEnabled(id: Long, enabled: Boolean) =
+        appDao.setSourceEnabled(id, enabled)
+
+    suspend fun deleteSavedSource(id: Long) =
+        appDao.deleteSavedSource(id)
+
+    suspend fun clearCatalogCache() = appDao.clearCatalogCache()
+}
