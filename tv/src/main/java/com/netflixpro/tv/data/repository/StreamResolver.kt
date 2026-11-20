@@ -1,0 +1,323 @@
+package com.netflixpro.tv.data.repository
+
+import com.netflixpro.tv.data.local.SavedSourceEntity
+import com.netflixpro.tv.data.model.EpisodeInfo
+import com.netflixpro.tv.data.model.GistProviderBundle
+import com.netflixpro.tv.data.model.MediaItem
+import com.netflixpro.tv.data.model.MediaType
+import com.netflixpro.tv.data.model.ResolvedStream
+import com.netflixpro.tv.data.model.SourceEngine
+import com.netflixpro.tv.data.model.StalkerPortalConfig
+import com.netflixpro.tv.data.model.StremioAddonConfig
+import com.netflixpro.tv.data.model.XtreamAccountConfig
+import com.netflixpro.tv.data.remote.NetworkClients
+import com.netflixpro.tv.data.remote.StalkerClient
+import com.netflixpro.tv.data.remote.StreamMatcher
+import com.netflixpro.tv.data.remote.StremioClient
+import com.netflixpro.tv.data.remote.XtreamClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Request
+import java.util.concurrent.atomic.AtomicInteger
+
+data class ProgressiveStreamEvent(
+    val newStreams: List<ResolvedStream> = emptyList(),
+    val completedSources: Int = 0,
+    val totalSources: Int = 0,
+    val statusMessage: String = "",
+    val isFinished: Boolean = false
+)
+
+class StreamResolver(
+    private val xtreamClient: XtreamClient,
+    private val stalkerClient: StalkerClient,
+    private val stremioClient: StremioClient
+) {
+    private val probeClient = NetworkClients.withTimeouts(connectSeconds = 3, readSeconds = 3)
+
+    fun resolveStreamsProgressively(
+        mediaItem: MediaItem,
+        imdbId: String?,
+        episode: EpisodeInfo?,
+        gistBundle: GistProviderBundle?,
+        savedSources: List<SavedSourceEntity>,
+        preferHindi: Boolean
+    ): Flow<ProgressiveStreamEvent> = channelFlow {
+        val seasonNum = episode?.seasonNumber
+        val episodeNum = episode?.episodeNumber
+        val effectiveImdb = imdbId?.takeIf { it.startsWith("tt") } ?: mediaItem.imdbId
+        val origLang = mediaItem.originalLanguage
+
+        val xtreamAccounts = buildList {
+            savedSources.filter { it.isEnabled && it.engine == SourceEngine.XTREAM }.forEach { s ->
+                val cleanUrl = XtreamClient.normalizeBaseUrl(s.url)
+                if (cleanUrl.isNotBlank() && s.username.isNotBlank() && s.password.isNotBlank()) {
+                    add(
+                        XtreamAccountConfig(
+                            id = "saved_xtream_${s.id}",
+                            name = s.label.ifBlank { "Xtream IPTV" },
+                            baseUrl = cleanUrl,
+                            username = s.username.trim(),
+                            password = s.password.trim(),
+                            fromGist = false,
+                            enabled = true
+                        )
+                    )
+                }
+            }
+            gistBundle?.xtreamAccounts?.filter { it.enabled }?.forEach { g ->
+                val cleanUrl = XtreamClient.normalizeBaseUrl(g.baseUrl)
+                if (cleanUrl.isNotBlank() && g.username.isNotBlank() && g.password.isNotBlank()) {
+                    add(g.copy(baseUrl = cleanUrl))
+                }
+            }
+        }.distinctBy { "${it.baseUrl.lowercase()}|${it.username.lowercase()}" }.take(8)
+
+        val stalkerPortals = buildList {
+            savedSources.filter { it.isEnabled && it.engine == SourceEngine.STALKER }.forEach { s ->
+                add(
+                    StalkerPortalConfig(
+                        id = "saved_stalker_${s.id}",
+                        name = s.label.ifBlank { "Stalker Portal" },
+                        portalUrl = s.url.trim().trimEnd('/'),
+                        macAddress = s.macAddress.trim().uppercase(),
+                        deviceId = s.deviceId.trim(),
+                        deviceId2 = s.deviceId2.trim(),
+                        serialNumber = s.serialNumber.trim(),
+                        fromGist = false,
+                        enabled = true
+                    )
+                )
+            }
+            gistBundle?.stalkerPortals?.filter { it.enabled }?.let { addAll(it) }
+        }.distinctBy { "${it.portalUrl.lowercase()}|${it.macAddress}|${it.deviceId}" }.take(8)
+
+        val stremioAddons = buildList {
+            savedSources.filter { it.isEnabled && it.engine == SourceEngine.STREMIO }.forEach { s ->
+                add(StremioAddonConfig("saved_stremio_${s.id}", s.label.ifBlank { "Stremio Addon" }, s.url.trim()))
+            }
+            gistBundle?.stremioAddons?.filter { it.enabled }?.let { addAll(it) }
+        }.distinctBy { it.manifestUrl.lowercase().trimEnd('/') }.take(8)
+
+        val directUrl = episode?.directStreamUrl ?: mediaItem.directStreamUrl
+        val hasDirectStalkerCmd = directUrl.isNullOrBlank() &&
+            mediaItem.sourceTag == "STALKER" &&
+            !mediaItem.directPortalUrl.isNullOrBlank() &&
+            !mediaItem.directMac.isNullOrBlank() &&
+            !mediaItem.directStreamId.isNullOrBlank()
+        val hasDirectSource = !directUrl.isNullOrBlank() || hasDirectStalkerCmd
+        val stremioEligible = !effectiveImdb.isNullOrBlank() || (mediaItem.tmdbId != null && mediaItem.tmdbId > 0)
+
+        val totalTasks = (if (hasDirectSource) 1 else 0) +
+            xtreamAccounts.size +
+            stalkerPortals.size +
+            (if (stremioEligible) stremioAddons.size else 0)
+
+        if (totalTasks == 0) {
+            send(
+                ProgressiveStreamEvent(
+                    completedSources = 0,
+                    totalSources = 0,
+                    statusMessage = "No active sources configured. Sync Gist or add Xtream/Stalker/Stremio in Settings.",
+                    isFinished = true
+                )
+            )
+            return@channelFlow
+        }
+
+        val completedCounter = AtomicInteger(0)
+        send(
+            ProgressiveStreamEvent(
+                completedSources = 0,
+                totalSources = totalTasks,
+                statusMessage = "Scanning $totalTasks active source(s) (Xtream • Stalker • Stremio)…"
+            )
+        )
+
+        suspend fun verifyAndEmit(sourceLabel: String, engine: SourceEngine, rawStreams: List<ResolvedStream>) {
+            val verified = if (rawStreams.isEmpty()) {
+                emptyList()
+            } else {
+                val uniqueSorted = sortStreams(rawStreams.distinctBy { it.url }, preferHindi)
+                when (engine) {
+                    SourceEngine.XTREAM -> uniqueSorted
+                    SourceEngine.STREMIO -> {
+                        val head = uniqueSorted.take(3)
+                        val tail = uniqueSorted.drop(3)
+                        val probedHead = head.map { stream ->
+                            async {
+                                val outcome = withTimeoutOrNull(2500L) { probeStreamStatus(stream) } ?: ProbeOutcome.UNKNOWN
+                                stream to outcome
+                            }
+                        }.awaitAll().mapNotNull { (stream, outcome) ->
+                            when (outcome) {
+                                ProbeOutcome.PLAYABLE -> stream.copy(isVerifiedReachable = true)
+                                ProbeOutcome.REJECTED -> null
+                                ProbeOutcome.UNKNOWN -> stream
+                            }
+                        }
+                        sortStreams(probedHead + tail, preferHindi)
+                    }
+                    else -> {
+                        val head = uniqueSorted.take(1)
+                        val tail = uniqueSorted.drop(1)
+                        val probedHead = head.map { stream ->
+                            async {
+                                val outcome = withTimeoutOrNull(2500L) { probeStreamStatus(stream) } ?: ProbeOutcome.UNKNOWN
+                                stream.copy(isVerifiedReachable = outcome == ProbeOutcome.PLAYABLE)
+                            }
+                        }.awaitAll()
+                        sortStreams(probedHead + tail, preferHindi)
+                    }
+                }
+            }
+
+            val done = completedCounter.incrementAndGet()
+            val msg = if (verified.isNotEmpty()) {
+                "Found ${verified.size} stream(s) on $sourceLabel ($done/$totalTasks)"
+            } else {
+                "Checked $sourceLabel ($done/$totalTasks)…"
+            }
+            send(ProgressiveStreamEvent(verified, done, totalTasks, msg))
+        }
+
+        val jobs = mutableListOf<kotlinx.coroutines.Job>()
+
+        if (!directUrl.isNullOrBlank()) {
+            jobs.add(launch {
+                val engine = when (mediaItem.sourceTag.uppercase()) {
+                    "XTREAM" -> SourceEngine.XTREAM
+                    "STALKER" -> SourceEngine.STALKER
+                    "STREMIO" -> SourceEngine.STREMIO
+                    else -> SourceEngine.CLOUD
+                }
+                val direct = StreamMatcher.buildScoredStream(
+                    id = "direct_${mediaItem.id}_${episode?.id ?: "m"}",
+                    rawTitle = episode?.let { "${mediaItem.title} • S${it.seasonNumber}E${it.episodeNumber}" } ?: mediaItem.title,
+                    url = directUrl,
+                    engine = engine,
+                    sourceName = "${engine.displayName} Direct",
+                    matchScore = 100,
+                    headers = mediaItem.directHeaders,
+                    preferHindi = preferHindi,
+                    originalLanguage = origLang
+                ).copy(priorityScore = 1700, isVerifiedReachable = true)
+                verifyAndEmit("Direct Source", engine, listOf(direct))
+            })
+        } else if (hasDirectStalkerCmd) {
+            jobs.add(launch {
+                val resolved = withTimeoutOrNull(9000L) {
+                    val directPortal = StalkerPortalConfig(
+                        id = mediaItem.directSourceId ?: "direct_stalker",
+                        name = "Stalker Direct",
+                        portalUrl = mediaItem.directPortalUrl,
+                        macAddress = mediaItem.directMac,
+                        deviceId = mediaItem.directDeviceId.orEmpty(),
+                        deviceId2 = mediaItem.directDeviceId2.orEmpty(),
+                        serialNumber = mediaItem.directSerialNumber.orEmpty()
+                    )
+                    stalkerClient.resolveDirectCmd(
+                        portal = directPortal,
+                        cmd = mediaItem.directStreamId,
+                        title = mediaItem.title,
+                        preferHindi = preferHindi,
+                        originalLanguage = origLang
+                    )?.let { listOf(it.copy(priorityScore = 1700)) } ?: emptyList()
+                }.orEmpty()
+                verifyAndEmit("Stalker Direct", SourceEngine.STALKER, resolved)
+            })
+        }
+
+        xtreamAccounts.forEach { account ->
+            jobs.add(launch {
+                val found = withTimeoutOrNull(28_000L) {
+                    if (mediaItem.mediaType == MediaType.SERIES && seasonNum != null && episodeNum != null) {
+                        xtreamClient.resolveSeriesEpisodeStreams(
+                            account, mediaItem.title, mediaItem.originalTitle, mediaItem.releaseYear,
+                            mediaItem.tmdbId, seasonNum, episodeNum, preferHindi, origLang
+                        )
+                    } else {
+                        xtreamClient.resolveMovieStreams(
+                            account, mediaItem.title, mediaItem.originalTitle, mediaItem.releaseYear,
+                            mediaItem.tmdbId, preferHindi, origLang
+                        )
+                    }
+                }.orEmpty()
+                verifyAndEmit(account.name, SourceEngine.XTREAM, found)
+            })
+        }
+
+        stalkerPortals.forEach { portal ->
+            jobs.add(launch {
+                val found = withTimeoutOrNull(10_000L) {
+                    stalkerClient.resolveStreams(
+                        portal, mediaItem.title, mediaItem.originalTitle, mediaItem.releaseYear,
+                        mediaItem.tmdbId, mediaItem.mediaType, seasonNum, episodeNum, preferHindi, origLang
+                    )
+                }.orEmpty()
+                verifyAndEmit(portal.name, SourceEngine.STALKER, found)
+            })
+        }
+
+        if (stremioEligible) {
+            stremioAddons.forEach { addon ->
+                jobs.add(launch {
+                    val found = withTimeoutOrNull(9_000L) {
+                        stremioClient.resolveStreams(
+                            addon, effectiveImdb, mediaItem.tmdbId, mediaItem.mediaType,
+                            seasonNum, episodeNum, preferHindi, origLang,
+                            mediaItem.title, mediaItem.originalTitle, mediaItem.releaseYear
+                        )
+                    }.orEmpty()
+                    verifyAndEmit(addon.name, SourceEngine.STREMIO, found)
+                })
+            }
+        }
+
+        jobs.joinAll()
+        send(ProgressiveStreamEvent(completedSources = totalTasks, totalSources = totalTasks, statusMessage = "Completed scanning $totalTasks source(s)", isFinished = true))
+    }
+
+    private enum class ProbeOutcome { PLAYABLE, REJECTED, UNKNOWN }
+
+    private suspend fun probeStreamStatus(stream: ResolvedStream): ProbeOutcome = withContext(Dispatchers.IO) {
+        runCatching {
+            val reqBuilder = Request.Builder()
+                .url(stream.url)
+                .header("Range", "bytes=0-1024")
+                .header("User-Agent", stream.headers["User-Agent"] ?: "NetflixProTvPlayer/1.0")
+                .get()
+            stream.headers.forEach { (k, v) -> if (!k.equals("User-Agent", true)) reqBuilder.header(k, v) }
+            probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val code = resp.code
+                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                val isHtmlOrJson = (contentType.contains("text/html") || contentType.contains("application/json")) &&
+                    !stream.url.contains(".m3u8", true)
+                when {
+                    isHtmlOrJson -> ProbeOutcome.REJECTED
+                    code in setOf(401, 403, 404, 410, 451) -> ProbeOutcome.REJECTED
+                    code in 200..299 || code == 206 -> ProbeOutcome.PLAYABLE
+                    else -> ProbeOutcome.UNKNOWN
+                }
+            }
+        }.getOrDefault(ProbeOutcome.UNKNOWN)
+    }
+
+    companion object {
+        fun sortStreams(streams: List<ResolvedStream>, preferHindi: Boolean): List<ResolvedStream> {
+            return streams.sortedWith(
+                compareByDescending<ResolvedStream> { if (preferHindi) it.isHindiPriority else false }
+                    .thenByDescending { it.engine == SourceEngine.XTREAM || it.engine == SourceEngine.STALKER }
+                    .thenByDescending { it.isVerifiedReachable }
+                    .thenByDescending { it.priorityScore }
+            )
+        }
+    }
+}

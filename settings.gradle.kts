@@ -25,3 +25,4 @@ dependencyResolutionManagement {
 rootProject.name = "Netflix Pro"
 
 include(":app")
+include(":tv")

@@ -1,4 +1,4 @@
-name: Build & Release Netflix Pro Mobile APK
+name: Build & Release Netflix Pro (Mobile & TV APKs)
 
 on:
   push:
@@ -18,17 +18,17 @@ permissions:
 
 jobs:
   build_and_release:
-    name: Build & Publish Mobile APK
+    name: Build & Publish Mobile + TV APKs
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21 (Required by AGP 9.1.1 & Gradle 9.3.1)
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          java-version: '21'
+          java-version: '17'
           distribution: 'temurin'
 
       - name: Setup Gradle 9.3.1
@@ -42,7 +42,7 @@ jobs:
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           fi
 
-      - name: Ensure debug.keystore exists for installable APK
+      - name: Ensure debug.keystore exists for installable APKs
         run: |
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -noprompt \
@@ -53,7 +53,7 @@ jobs:
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
-              -dname "CN=Netflix Pro Mobile,O=Android,C=IN"
+              -dname "CN=Netflix Pro,O=Android,C=IN"
           fi
 
       - name: Inject TMDB_API_KEY into .env for Secrets Gradle Plugin
@@ -62,18 +62,29 @@ jobs:
         run: |
           printf 'TMDB_API_KEY=%s\n' "${TMDB_API_KEY:-MY_TMDB_API_KEY}" > .env
 
-      - name: Build Android Mobile APK
+      - name: Build Android Mobile APK (:app:assembleDebug)
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: gradle :app:assembleDebug --stacktrace --no-configuration-cache
 
-      - name: Prepare Release APK Assets
+      - name: Build Android TV APK (:tv:assembleDebug)
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: gradle :tv:assembleDebug --stacktrace --no-configuration-cache
+
+      - name: Prepare Mobile & TV Release APK Assets
         id: prep
         run: |
-          mkdir -p dist
-          RAW_APK=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
-          if [ -z "$RAW_APK" ]; then
-            echo "No APK found!"
+          mkdir -p dist/mobile dist/tv
+          MOBILE_RAW_APK=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
+          TV_RAW_APK=$(ls tv/build/outputs/apk/debug/*.apk | head -n 1)
+
+          if [ -z "$MOBILE_RAW_APK" ]; then
+            echo "No Mobile APK found!"
+            exit 1
+          fi
+          if [ -z "$TV_RAW_APK" ]; then
+            echo "No TV APK found!"
             exit 1
           fi
 
@@ -85,39 +96,58 @@ jobs:
             TAG_NAME="v1.0.${GITHUB_RUN_NUMBER}"
           fi
 
-          VERSIONED_APK="dist/NetflixPro-Mobile-${TAG_NAME}.apk"
-          cp "$RAW_APK" "$VERSIONED_APK"
-          cp "$RAW_APK" "dist/NetflixPro-Mobile-latest.apk"
+          MOBILE_VERSIONED_APK="dist/mobile/NetflixPro-Mobile-${TAG_NAME}.apk"
+          MOBILE_LATEST_APK="dist/mobile/NetflixPro-Mobile-latest.apk"
+          TV_VERSIONED_APK="dist/tv/NetflixPro-TV-${TAG_NAME}.apk"
+          TV_LATEST_APK="dist/tv/NetflixPro-TV-latest.apk"
+
+          cp "$MOBILE_RAW_APK" "$MOBILE_VERSIONED_APK"
+          cp "$MOBILE_RAW_APK" "$MOBILE_LATEST_APK"
+          cp "$TV_RAW_APK" "$TV_VERSIONED_APK"
+          cp "$TV_RAW_APK" "$TV_LATEST_APK"
 
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "apk_file=${VERSIONED_APK}" >> "$GITHUB_OUTPUT"
+          echo "mobile_apk=${MOBILE_VERSIONED_APK}" >> "$GITHUB_OUTPUT"
+          echo "mobile_latest=${MOBILE_LATEST_APK}" >> "$GITHUB_OUTPUT"
+          echo "tv_apk=${TV_VERSIONED_APK}" >> "$GITHUB_OUTPUT"
+          echo "tv_latest=${TV_LATEST_APK}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload APK Workflow Artifact
+      - name: Upload Mobile APK Workflow Artifact
         uses: actions/upload-artifact@v4
         with:
           name: netflix-pro-mobile-apk-${{ steps.prep.outputs.tag_name }}
-          path: dist/*.apk
+          path: dist/mobile/*.apk
           if-no-files-found: error
 
-      - name: Publish APK to GitHub Releases
+      - name: Upload TV APK Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: netflix-pro-tv-apk-${{ steps.prep.outputs.tag_name }}
+          path: dist/tv/*.apk
+          if-no-files-found: error
+
+      - name: Publish Mobile & TV APKs to GitHub Releases
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.prep.outputs.tag_name }}
-          name: "Netflix Pro Mobile ${{ steps.prep.outputs.tag_name }}"
+          name: "Netflix Pro Mobile & TV ${{ steps.prep.outputs.tag_name }}"
           make_latest: true
           generate_release_notes: true
           body: |
-            ### Netflix Pro Mobile (${{ steps.prep.outputs.tag_name }})
+            ### Netflix Pro Mobile & Android TV (${{ steps.prep.outputs.tag_name }})
 
-            Download and install **`NetflixPro-Mobile-${{ steps.prep.outputs.tag_name }}.apk`** (or **`NetflixPro-Mobile-latest.apk`**) directly on your Android mobile device.
+            Both APKs use separate application IDs and can be installed side-by-side:
+            - **Android Mobile / Tablet:** Download **`NetflixPro-Mobile-${{ steps.prep.outputs.tag_name }}.apk`** (or **`NetflixPro-Mobile-latest.apk`**)
+            - **Android TV / Google TV / Fire TV:** Download **`NetflixPro-TV-${{ steps.prep.outputs.tag_name }}.apk`** (or **`NetflixPro-TV-latest.apk`**)
 
-            **Highlights:**
-            - Cinematic Netflix-style animated launch intro
-            - Curated Netflix Pro dark UI starting with Bollywood Latest Movies + OTT hubs on Home
-            - Stalker Portal (MAC + Device ID / Device ID 2 / Serial), Xtream IPTV, Stremio & Gist source management
-            - Smart Hindi & Hindi Dubbed priority matching with automatic working-stream fallback
-            - Full-screen landscape Media3 ExoPlayer with gestures, audio boost, track selectors & stream switcher
+            **TV Edition Highlights (`com.netflixpro.tv`):**
+            - Leanback Android TV / Google TV / Fire TV launcher banner & adaptive icon
+            - 10-foot Netflix-style dark UI with left navigation rail (`Home`, `Movies`, `Series`, `Live TV`, `Search`, `Settings`) & 100% TV remote D-Pad focus highlights
+            - Shared Gist provider sync + Xtream IPTV, Stalker MAC Portal (with Device ID), and Stremio addons + Live TV channels
+            - Media3 ExoPlayer with TV remote D-Pad Left/Right (±10s seek), OK (Play/Pause), and Down (Sources / Audio / Subtitles drawer)
           files: |
-            ${{ steps.prep.outputs.apk_file }}
-            dist/NetflixPro-Mobile-latest.apk
+            ${{ steps.prep.outputs.mobile_apk }}
+            ${{ steps.prep.outputs.mobile_latest }}
+            ${{ steps.prep.outputs.tv_apk }}
+            ${{ steps.prep.outputs.tv_latest }}

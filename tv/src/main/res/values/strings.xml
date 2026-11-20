@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">Netflix Pro TV</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_movies">Movies</string>
+    <string name="nav_series">Series</string>
+    <string name="nav_live_tv">Live TV</string>
+    <string name="nav_search">Search</string>
+    <string name="nav_settings">Settings</string>
+    <string name="action_play_now">Play Now</string>
+    <string name="action_details">More Info</string>
+    <string name="action_my_list">My List</string>
+    <string name="action_in_my_list">In My List</string>
+    <string name="action_sync_gist">Sync Gist Now</string>
+    <string name="action_reset_gist">Reset Default</string>
+</resources>
