@@ -253,15 +253,15 @@ class StreamResolver(
                     val directPortal = StalkerPortalConfig(
                         id = mediaItem.directSourceId ?: "direct_stalker",
                         name = "Stalker Direct",
-                        portalUrl = mediaItem.directPortalUrl!!,
-                        macAddress = mediaItem.directMac!!,
+                        portalUrl = mediaItem.directPortalUrl,
+                        macAddress = mediaItem.directMac,
                         deviceId = mediaItem.directDeviceId.orEmpty(),
                         deviceId2 = mediaItem.directDeviceId2.orEmpty(),
                         serialNumber = mediaItem.directSerialNumber.orEmpty()
                     )
                     stalkerClient.resolveDirectCmd(
                         portal = directPortal,
-                        cmd = mediaItem.directStreamId!!,
+                        cmd = mediaItem.directStreamId,
                         title = mediaItem.title,
                         preferHindi = preferHindi,
                         originalLanguage = origLang
