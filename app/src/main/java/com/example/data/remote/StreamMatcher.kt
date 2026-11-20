@@ -311,10 +311,6 @@ object StreamMatcher {
         return bestScore
     }
 
-    /**
-     * Strict title mismatch check for Stremio items (strips addon noise like PenguPlay / VidLink
-     * and checks whether the actual movie/series title overlaps with the target TMDB title).
-     */
     fun isLikelyTitleMismatch(
         candidateReleaseLabel: String,
         targetTitle: String,
@@ -330,7 +326,6 @@ object StreamMatcher {
             return true
         }
 
-        // Extract meaningful title portion after bullet/addon prefix if present (e.g. "PenguPlay 1080p • VidLink • Ghooskhor Pandat (2026) • ...")
         val segments = label.split("•", "\n")
             .map { it.trim() }
             .filter { it.isNotBlank() }
@@ -411,8 +406,6 @@ object StreamMatcher {
         val hasExplicitHindi = explicitHindiRegex.containsMatchIn(langProbe)
         val hasBareDub = bareDubWordRegex.containsMatchIn(langProbe)
 
-        // Strict check: if stream explicitly says "Kannada dub audio" / "Telugu dub audio" / "Malayalam dub audio"
-        // without explicit Hindi dubbing, NEVER mark it as "Hindi Dubbed"!
         val hasExplicitNonHindiDub = Regex(
             "\\b(?:tamil|telugu|malayalam|kannada|english|spanish|ptbr|portuguese|french|arabic|korean|japanese)\\s*dub(?:bed)?\\b",
             RegexOption.IGNORE_CASE

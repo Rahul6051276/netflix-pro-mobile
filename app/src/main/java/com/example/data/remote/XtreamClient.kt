@@ -197,7 +197,6 @@ class XtreamClient(
                 targetYear = year,
                 targetTmdbId = tmdbId
             )
-            // Lowered threshold from 72 -> 64 so valid Xtream titles with extra tags/year variations are captured
             if (matchScore < 64) return true
 
             val streamId = validateStreamId(fields["stream_id"], fields["id"], fields["vod_id"])
@@ -207,7 +206,7 @@ class XtreamClient(
             val directSrc = sanitizeDirectUrl(fields["direct_source"]).orEmpty()
             val catName = resolveCategoryNames(fields, categories, fallbackCategoryName)
 
-            val probe = "$rawName $catName".lowercase()
+            val probe = "$rawName$catName".lowercase()
             val hindiHint = probe.contains("hindi") || probe.contains("hin") ||
                 probe.contains("bolly") || probe.contains("dual") || probe.contains("multi")
 
@@ -232,15 +231,11 @@ class XtreamClient(
             return true
         }
 
-        // 1. Stream ALL VOD entries across ALL categories in O(1) RAM
         val globalScanned = streamPlayerApiArray(normalizedAccount, "get_vod_streams") { fields ->
             processVodFields(fields, "")
         }
 
-        // 2. Category fallback: whenever unfiltered get_vod_streams yields 0 matches (or 0 items),
-        //    scan prioritized Hindi/Bollywood/South/Hollywood categories directly!
-        val shouldScanCategories = categories.isNotEmpty() && rawCandidates.isEmpty()
-        if (shouldScanCategories) {
+        if (categories.isNotEmpty() && rawCandidates.isEmpty()) {
             val orderedCategories = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false)
             val maxCategoriesToScan = if (globalScanned == 0) orderedCategories.size else minOf(orderedCategories.size, 18)
             val deadlineMs = System.currentTimeMillis() + 18_000L
@@ -373,7 +368,7 @@ class XtreamClient(
             if (sid.isBlank()) return true
 
             val catName = resolveCategoryNames(fields, categories, fallbackCategoryName)
-            val probe = "$rawName $catName".lowercase()
+            val probe = "$rawName$catName".lowercase()
             val hindiHint = probe.contains("hindi") || probe.contains("hin") ||
                 probe.contains("bolly") || probe.contains("dual") || probe.contains("multi")
 
@@ -392,8 +387,7 @@ class XtreamClient(
             processSeriesFields(fields, "")
         }
 
-        val shouldScanCategories = categories.isNotEmpty() && matched.isEmpty()
-        if (shouldScanCategories) {
+        if (categories.isNotEmpty() && matched.isEmpty()) {
             val orderedCategories = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = true)
             val maxCategoriesToScan = if (globalScanned == 0) orderedCategories.size else minOf(orderedCategories.size, 18)
             val deadlineMs = System.currentTimeMillis() + 18_000L
@@ -465,7 +459,7 @@ class XtreamClient(
                         headers = mapOf("User-Agent" to PRIMARY_USER_AGENT),
                         preferHindi = preferHindi,
                         originalLanguage = originalLanguage,
-                        extraMeta = "${parsed.extraMeta} ${ep.title}"
+                        extraMeta = "${parsed.extraMeta}${ep.title}"
                     ).copy(isVerifiedReachable = true)
                 )
             }
