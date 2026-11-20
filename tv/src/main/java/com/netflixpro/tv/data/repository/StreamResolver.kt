@@ -120,10 +120,9 @@ class StreamResolver(
         val hasDirectSource = !directUrl.isNullOrBlank() || hasDirectStalkerCmd
         val stremioEligible = !effectiveImdb.isNullOrBlank() || (mediaItem.tmdbId != null && mediaItem.tmdbId > 0)
 
-        val totalTasks = (if (hasDirectSource) 1 else 0) +
-            xtreamAccounts.size +
-            stalkerPortals.size +
-            (if (stremioEligible) stremioAddons.size else 0)
+        val iptvTaskCount = (if (hasDirectSource) 1 else 0) + xtreamAccounts.size + stalkerPortals.size
+        val stremioTaskCount = if (stremioEligible) stremioAddons.size else 0
+        val totalTasks = iptvTaskCount + stremioTaskCount
 
         if (totalTasks == 0) {
             send(
@@ -138,11 +137,18 @@ class StreamResolver(
         }
 
         val completedCounter = AtomicInteger(0)
+        val iptvFoundCounter = AtomicInteger(0)
+        val stremioFoundCounter = AtomicInteger(0)
+
         send(
             ProgressiveStreamEvent(
                 completedSources = 0,
                 totalSources = totalTasks,
-                statusMessage = "Scanning $totalTasks active source(s) (Xtream • Stalker • Stremio)…"
+                statusMessage = if (iptvTaskCount > 0) {
+                    "Phase 1/2: Scanning $iptvTaskCount IPTV source(s) (Xtream • Stalker) first…"
+                } else {
+                    "Scanning $stremioTaskCount Stremio addon(s)…"
+                }
             )
         )
 
@@ -184,19 +190,29 @@ class StreamResolver(
                 }
             }
 
+            if (engine == SourceEngine.XTREAM || engine == SourceEngine.STALKER || engine == SourceEngine.CLOUD) {
+                iptvFoundCounter.addAndGet(verified.size)
+            } else if (engine == SourceEngine.STREMIO) {
+                stremioFoundCounter.addAndGet(verified.size)
+            }
+
             val done = completedCounter.incrementAndGet()
             val msg = if (verified.isNotEmpty()) {
-                "Found ${verified.size} stream(s) on $sourceLabel ($done/$totalTasks)"
+                "Found ${verified.size} ${engine.badge} link(s) on $sourceLabel ($done/$totalTasks)"
             } else {
-                "Checked $sourceLabel ($done/$totalTasks)…"
+                "Checked ${engine.badge} $sourceLabel ($done/$totalTasks)…"
             }
             send(ProgressiveStreamEvent(verified, done, totalTasks, msg))
         }
 
-        val jobs = mutableListOf<kotlinx.coroutines.Job>()
+        // =========================================================================
+        // PHASE 1: IPTV FIRST (Direct + Xtream IPTV + Stalker Portal)
+        // Runs with 100% dedicated TV Wi-Fi bandwidth — ZERO Stremio interference!
+        // =========================================================================
+        val iptvJobs = mutableListOf<kotlinx.coroutines.Job>()
 
         if (!directUrl.isNullOrBlank()) {
-            jobs.add(launch {
+            iptvJobs.add(launch {
                 val engine = when (mediaItem.sourceTag.uppercase()) {
                     "XTREAM" -> SourceEngine.XTREAM
                     "STALKER" -> SourceEngine.STALKER
@@ -217,7 +233,7 @@ class StreamResolver(
                 verifyAndEmit("Direct Source", engine, listOf(direct))
             })
         } else if (hasDirectStalkerCmd) {
-            jobs.add(launch {
+            iptvJobs.add(launch {
                 val resolved = withTimeoutOrNull(9000L) {
                     val directPortal = StalkerPortalConfig(
                         id = mediaItem.directSourceId ?: "direct_stalker",
@@ -241,7 +257,7 @@ class StreamResolver(
         }
 
         xtreamAccounts.forEach { account ->
-            jobs.add(launch {
+            iptvJobs.add(launch {
                 val found = withTimeoutOrNull(35_000L) {
                     if (mediaItem.mediaType == MediaType.SERIES && seasonNum != null && episodeNum != null) {
                         xtreamClient.resolveSeriesEpisodeStreams(
@@ -260,8 +276,8 @@ class StreamResolver(
         }
 
         stalkerPortals.forEach { portal ->
-            jobs.add(launch {
-                val found = withTimeoutOrNull(10_000L) {
+            iptvJobs.add(launch {
+                val found = withTimeoutOrNull(12_000L) {
                     stalkerClient.resolveStreams(
                         portal, mediaItem.title, mediaItem.originalTitle, mediaItem.releaseYear,
                         mediaItem.tmdbId, mediaItem.mediaType, seasonNum, episodeNum, preferHindi, origLang
@@ -271,9 +287,27 @@ class StreamResolver(
             })
         }
 
-        if (stremioEligible) {
-            stremioAddons.forEach { addon ->
-                jobs.add(launch {
+        // Wait until ALL IPTV sources complete before launching Stremio!
+        iptvJobs.joinAll()
+
+        // =========================================================================
+        // PHASE 2: STREMIO SECOND (Backup / Extra Streams AFTER IPTV finishes)
+        // =========================================================================
+        if (stremioTaskCount > 0) {
+            val iptvCountNow = iptvFoundCounter.get()
+            send(
+                ProgressiveStreamEvent(
+                    completedSources = completedCounter.get(),
+                    totalSources = totalTasks,
+                    statusMessage = if (iptvCountNow > 0) {
+                        "$iptvCountNow IPTV link(s) ready • Phase 2/2: Loading Stremio backup…"
+                    } else {
+                        "Phase 2/2: Scanning $stremioTaskCount Stremio addon(s)…"
+                    }
+                )
+            )
+            val stremioJobs = stremioAddons.map { addon ->
+                launch {
                     val found = withTimeoutOrNull(9_000L) {
                         stremioClient.resolveStreams(
                             addon, effectiveImdb, mediaItem.tmdbId, mediaItem.mediaType,
@@ -282,12 +316,20 @@ class StreamResolver(
                         )
                     }.orEmpty()
                     verifyAndEmit(addon.name, SourceEngine.STREMIO, found)
-                })
+                }
             }
+            stremioJobs.joinAll()
         }
 
-        jobs.joinAll()
-        send(ProgressiveStreamEvent(completedSources = totalTasks, totalSources = totalTasks, statusMessage = "Completed scanning $totalTasks source(s)", isFinished = true))
+        val finalIptv = iptvFoundCounter.get()
+        val finalStremio = stremioFoundCounter.get()
+        val doneMsg = when {
+            finalIptv > 0 && finalStremio > 0 -> "Ready • $finalIptv IPTV + $finalStremio Stremio source(s)"
+            finalIptv > 0 -> "Ready • $finalIptv IPTV source(s)"
+            finalStremio > 0 -> "Ready • $finalStremio Stremio source(s)"
+            else -> "Completed scanning $totalTasks source(s)"
+        }
+        send(ProgressiveStreamEvent(completedSources = totalTasks, totalSources = totalTasks, statusMessage = doneMsg, isFinished = true))
     }
 
     private enum class ProbeOutcome { PLAYABLE, REJECTED, UNKNOWN }

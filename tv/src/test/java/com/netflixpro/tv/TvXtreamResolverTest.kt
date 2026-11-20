@@ -86,10 +86,20 @@ class TvXtreamResolverTest {
         for ((item, ep) in testItems) {
             val t0 = System.currentTimeMillis()
             val events = resolver.resolveStreamsProgressively(item, item.imdbId, ep, bundle, emptyList(), true).toList()
+            val firstStremioEventIdx = events.indexOfFirst { ev -> ev.newStreams.any { it.engine == SourceEngine.STREMIO } }
+            val lastIptvEventIdx = events.indexOfLast { ev ->
+                ev.newStreams.any { it.engine == SourceEngine.XTREAM || it.engine == SourceEngine.STALKER }
+            }
+            if (firstStremioEventIdx >= 0 && lastIptvEventIdx >= 0) {
+                assertTrue(
+                    "PHASE ORDER VIOLATION for ${item.title}: lastIptvEventIdx=$lastIptvEventIdx >= firstStremioEventIdx=$firstStremioEventIdx",
+                    lastIptvEventIdx < firstStremioEventIdx
+                )
+            }
             val streams = StreamResolver.sortStreams(events.flatMap { it.newStreams }.distinctBy { it.url }, true)
             val xtStreams = streams.filter { it.engine == SourceEngine.XTREAM }
             val stStreams = streams.filter { it.engine == SourceEngine.STREMIO }
-            println("TV_DIAG_ITEM[${item.mediaType}:${item.title}]: total=${streams.size} (xtream=${xtStreams.size}, stremio=${stStreams.size}) ms=${System.currentTimeMillis() - t0}")
+            println("TV_DIAG_ITEM[${item.mediaType}:${item.title}]: total=${streams.size} (xtream=${xtStreams.size}, stremio=${stStreams.size}) order(lastIptv=$lastIptvEventIdx, firstStremio=$firstStremioEventIdx) ms=${System.currentTimeMillis() - t0}")
             xtStreams.take(3).forEach { s ->
                 println("   XT -> [${s.languageLabel}|hi=${s.isHindiPriority}|score=${s.matchScore}] ${s.title} | ${s.sourceName}")
             }

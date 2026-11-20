@@ -543,7 +543,7 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
                             episodeTitle = effectiveEpisode?.title ?: cur.episodeTitle,
                             seasonEpisodes = effectiveSeasonEpisodes.ifEmpty { cur.seasonEpisodes },
                             startPositionMs = savedPos,
-                            resolutionStatus = "Scanning Xtream, Stalker & Stremio sources…"
+                            resolutionStatus = "Phase 1/2: Scanning IPTV sources (Xtream • Stalker) first…"
                         )
                     )
                 } else state

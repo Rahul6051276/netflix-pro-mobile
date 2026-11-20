@@ -324,27 +324,14 @@ fun TvVideoPlayerScreen(
         }
     }
 
-    // Auto-select highest-priority non-failed stream as progressive sources arrive (prioritizing Xtream/Stalker IPTV over Stremio)
-    LaunchedEffect(session.sessionId, session.streams, failedUrls, session.isResolvingMore) {
+    // Auto-select highest-priority non-failed stream (IPTV resolves first in Phase 1; Stremio appends in Phase 2)
+    LaunchedEffect(session.sessionId, session.streams, failedUrls) {
         val currentUrl = activeStreamUrl
         val currentObj = session.streams.firstOrNull { it.url == currentUrl }
         val topWorking = session.streams.firstOrNull { it.url !in failedUrls }
-        val hasIptvReady = session.streams.any {
-            it.url !in failedUrls && (it.engine == SourceEngine.XTREAM || it.engine == SourceEngine.STALKER)
-        }
 
         if (currentUrl == null || currentUrl in failedUrls) {
             if (topWorking != null) {
-                // If only Stremio arrived in the first second while Xtream/Stalker IPTV is still scanning,
-                // wait briefly so IPTV starts cleanly on frame 1 without double-loading Stremio.
-                if (
-                    session.isResolvingMore &&
-                    !session.isLiveStream &&
-                    !hasIptvReady &&
-                    topWorking.engine == SourceEngine.STREMIO
-                ) {
-                    delay(2_200L)
-                }
                 playbackError = null
                 activeStreamUrl = topWorking.url
             }
