@@ -258,7 +258,7 @@ class StreamResolver(
 
         xtreamAccounts.forEach { account ->
             iptvJobs.add(launch {
-                val found = withTimeoutOrNull(35_000L) {
+                val found = withTimeoutOrNull(45_000L) {
                     if (mediaItem.mediaType == MediaType.SERIES && seasonNum != null && episodeNum != null) {
                         xtreamClient.resolveSeriesEpisodeStreams(
                             account, mediaItem.title, mediaItem.originalTitle, mediaItem.releaseYear,
@@ -271,7 +271,13 @@ class StreamResolver(
                         )
                     }
                 }.orEmpty()
-                verifyAndEmit(account.name, SourceEngine.XTREAM, found)
+                val label = if (found.isEmpty()) {
+                    val diag = xtreamClient.lastDiagnosticNote(account.id)
+                    if (!diag.isNullOrBlank()) "${account.name} [$diag]" else account.name
+                } else {
+                    account.name
+                }
+                verifyAndEmit(label, SourceEngine.XTREAM, found)
             })
         }
 

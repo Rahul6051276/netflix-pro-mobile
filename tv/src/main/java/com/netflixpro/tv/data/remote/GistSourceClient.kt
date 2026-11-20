@@ -13,7 +13,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 class GistSourceClient(
-    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 8, readSeconds = 10)
+    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 12, readSeconds = 15)
 ) {
     suspend fun fetchBundle(gistUrl: String): GistProviderBundle = withContext(Dispatchers.IO) {
         val normalizedUrl = gistUrl.trim()
