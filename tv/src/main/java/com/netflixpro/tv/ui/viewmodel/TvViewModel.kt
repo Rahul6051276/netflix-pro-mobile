@@ -459,35 +459,88 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         resolveJob?.cancel()
         val sessionId = java.util.UUID.randomUUID().toString()
+        val initialSeason = episode?.seasonNumber ?: if (item.mediaType == MediaType.SERIES) 1 else null
+        val initialEpisode = episode?.episodeNumber ?: if (item.mediaType == MediaType.SERIES) 1 else null
         val initialSession = PlaybackSession(
             sessionId = sessionId,
             mediaItem = item,
             streams = emptyList(),
             activeStreamIndex = 0,
-            seasonNumber = episode?.seasonNumber,
-            episodeNumber = episode?.episodeNumber,
+            seasonNumber = initialSeason,
+            episodeNumber = initialEpisode,
             episodeTitle = episode?.title,
             seasonEpisodes = seasonEpisodes,
             startPositionMs = 0L,
             isResolvingMore = true,
-            resolutionStatus = "Scanning Xtream, Stalker & Stremio sources…",
+            resolutionStatus = if (item.mediaType == MediaType.SERIES && episode == null) {
+                "Loading Season & Episode info…"
+            } else {
+                "Scanning Xtream, Stalker & Stremio sources…"
+            },
             isLiveStream = false
         )
         _uiState.update { it.copy(playbackSession = initialSession) }
 
         resolveJob = viewModelScope.launch(Dispatchers.IO) {
-            val savedPos = if (episode == null) repository.getSavedPositionMs(item.id) else 0L
-            if (savedPos > 0L) {
-                _uiState.update { state ->
-                    val cur = state.playbackSession
-                    if (cur != null && cur.sessionId == sessionId) {
-                        state.copy(playbackSession = cur.copy(startPositionMs = savedPos))
-                    } else state
+            val savedCw = repository.getContinueWatchingById(item.id)
+            var effectiveEpisode = episode
+            var effectiveSeasonEpisodes = seasonEpisodes
+            var effectiveImdb = imdbIdOverride
+
+            if (item.mediaType == MediaType.SERIES && effectiveEpisode == null) {
+                val cachedDetails = _uiState.value.selectedDetails?.takeIf { it.item.id == item.id }
+                val details = cachedDetails ?: runCatching { repository.fetchDetails(item) }.getOrNull()
+                if (effectiveImdb.isNullOrBlank()) {
+                    effectiveImdb = details?.imdbId ?: item.imdbId
                 }
+                val targetSeason = savedCw?.seasonNumber
+                    ?: details?.seasons?.firstOrNull()?.seasonNumber
+                    ?: 1
+                val loadedEps = effectiveSeasonEpisodes
+                    .takeIf { it.isNotEmpty() && it.first().seasonNumber == targetSeason }
+                    ?: details?.let { runCatching { repository.fetchEpisodes(it, targetSeason) }.getOrDefault(emptyList()) }
+                    ?: emptyList()
+                effectiveSeasonEpisodes = loadedEps
+
+                val targetEpNum = savedCw?.episodeNumber?.takeIf { savedCw.seasonNumber == targetSeason } ?: 1
+                effectiveEpisode = loadedEps.firstOrNull { it.episodeNumber == targetEpNum }
+                    ?: loadedEps.firstOrNull()
+                    ?: EpisodeInfo(
+                        id = "${item.id}_s${targetSeason}_e$targetEpNum",
+                        seasonNumber = targetSeason,
+                        episodeNumber = targetEpNum,
+                        title = savedCw?.episodeTitle?.takeIf { savedCw.seasonNumber == targetSeason && savedCw.episodeNumber == targetEpNum }
+                            ?: "Episode $targetEpNum"
+                    )
+            }
+
+            val savedPos = when {
+                item.mediaType != MediaType.SERIES -> savedCw?.positionMs ?: 0L
+                savedCw != null &&
+                    effectiveEpisode != null &&
+                    savedCw.seasonNumber == effectiveEpisode.seasonNumber &&
+                    savedCw.episodeNumber == effectiveEpisode.episodeNumber -> savedCw.positionMs
+                else -> 0L
+            }
+
+            _uiState.update { state ->
+                val cur = state.playbackSession
+                if (cur != null && cur.sessionId == sessionId) {
+                    state.copy(
+                        playbackSession = cur.copy(
+                            seasonNumber = effectiveEpisode?.seasonNumber ?: cur.seasonNumber,
+                            episodeNumber = effectiveEpisode?.episodeNumber ?: cur.episodeNumber,
+                            episodeTitle = effectiveEpisode?.title ?: cur.episodeTitle,
+                            seasonEpisodes = effectiveSeasonEpisodes.ifEmpty { cur.seasonEpisodes },
+                            startPositionMs = savedPos,
+                            resolutionStatus = "Scanning Xtream, Stalker & Stremio sources…"
+                        )
+                    )
+                } else state
             }
 
             val preferHindi = _uiState.value.preferences.preferHindiAudio
-            repository.resolveStreamsProgressively(item, imdbIdOverride, episode).collect { event ->
+            repository.resolveStreamsProgressively(item, effectiveImdb, effectiveEpisode).collect { event ->
                 _uiState.update { state ->
                     val current = state.playbackSession
                     if (current == null || current.sessionId != sessionId) return@update state

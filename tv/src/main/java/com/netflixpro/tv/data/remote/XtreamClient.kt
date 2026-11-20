@@ -17,6 +17,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -30,7 +31,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 class XtreamClient(
-    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 10, readSeconds = 25)
+    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 6, readSeconds = 25)
 ) {
     private val vodCatCache = LruCache<String, Pair<Long, Map<String, String>>>(6)
     private val seriesCatCache = LruCache<String, Pair<Long, Map<String, String>>>(6)
@@ -331,11 +332,11 @@ class XtreamClient(
         if (categories.size >= 8) {
             val prioritized = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false, targetYear = year)
                 .filter { (_, catName) -> !nonTargetForeignCategoryRegex.containsMatchIn(catName) }
-                .take(22)
+                .take(20)
 
             val deadlineMs = System.currentTimeMillis() + 14_000L
-            for (batch in prioritized.chunked(4)) {
-                if (System.currentTimeMillis() > deadlineMs && rawCandidates.isNotEmpty()) break
+            for (batch in prioritized.chunked(2)) {
+                if (System.currentTimeMillis() > deadlineMs) break
                 coroutineScope {
                     batch.map { (catId, catName) ->
                         async(Dispatchers.IO) {
@@ -357,15 +358,26 @@ class XtreamClient(
         if (rawCandidates.isEmpty()) {
             val globalScanned = streamPlayerApiArray(normalizedAccount, "get_vod_streams") { fields ->
                 processVodFields(fields, "")
+                val exactReady = synchronized(rawCandidates) {
+                    rawCandidates.count { it.matchScore >= 96 && (!preferHindi || it.isHindiHint) } >= 3
+                }
+                !exactReady
             }
             if (globalScanned == 0 && categories.isNotEmpty()) {
-                val remaining = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false, targetYear = year).take(26)
+                val remaining = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false, targetYear = year).take(22)
                 val deadlineMs = System.currentTimeMillis() + 14_000L
-                for ((catId, catName) in remaining) {
-                    if (System.currentTimeMillis() > deadlineMs && rawCandidates.isNotEmpty()) break
-                    streamPlayerApiArray(normalizedAccount, "get_vod_streams", mapOf("category_id" to catId)) { fields ->
-                        processVodFields(fields, catName)
+                for (batch in remaining.chunked(2)) {
+                    if (System.currentTimeMillis() > deadlineMs) break
+                    coroutineScope {
+                        batch.map { (catId, catName) ->
+                            async(Dispatchers.IO) {
+                                streamPlayerApiArray(normalizedAccount, "get_vod_streams", mapOf("category_id" to catId)) { fields ->
+                                    processVodFields(fields, catName)
+                                }
+                            }
+                        }.awaitAll()
                     }
+                    if (synchronized(rawCandidates) { rawCandidates.isNotEmpty() }) break
                 }
             }
         }
@@ -381,19 +393,27 @@ class XtreamClient(
                 .take(6)
         }
 
+        val infoByStreamId = coroutineScope {
+            topCandidates.take(2).map { cand ->
+                async(Dispatchers.IO) {
+                    cand.streamId to withTimeoutOrNull(3_500L) { fetchVodInfo(normalizedAccount, cand.streamId) }
+                }
+            }.awaitAll().toMap()
+        }
+
         val resolved = mutableListOf<ResolvedStream>()
         val targetYearNum = year.take(4).toIntOrNull()
 
-        for ((index, cand) in topCandidates.withIndex()) {
-            val info = if (index < 4) fetchVodInfo(normalizedAccount, cand.streamId) else null
+        for (cand in topCandidates) {
+            val info = infoByStreamId[cand.streamId]
             var effectiveMatchScore = cand.matchScore
             if (info != null) {
                 if (tmdbId != null && info.tmdbId != null && tmdbId > 0 && info.tmdbId > 0) {
                     if (tmdbId == info.tmdbId) effectiveMatchScore = 100
-                    else if (cand.matchScore < 94) continue
+                    else if (cand.matchScore < 82) continue
                 }
                 val infoYearNum = info.releaseYear.take(4).toIntOrNull()
-                if (effectiveMatchScore < 98 && infoYearNum != null && targetYearNum != null && abs(infoYearNum - targetYearNum) > 1) {
+                if (effectiveMatchScore < 88 && infoYearNum != null && targetYearNum != null && abs(infoYearNum - targetYearNum) > 2) {
                     continue
                 }
             }
@@ -476,7 +496,8 @@ class XtreamClient(
                 targetTitle = title,
                 targetOriginalTitle = originalTitle,
                 targetYear = year,
-                targetTmdbId = tmdbId
+                targetTmdbId = tmdbId,
+                isSeries = true
             )
             if (score < 72) return true
 
@@ -509,11 +530,11 @@ class XtreamClient(
         if (categories.size >= 8) {
             val prioritized = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = true)
                 .filter { (_, catName) -> !nonTargetForeignCategoryRegex.containsMatchIn(catName) }
-                .take(15)
+                .take(16)
 
-            val deadlineMs = System.currentTimeMillis() + 10_000L
-            for (batch in prioritized.chunked(3)) {
-                if (System.currentTimeMillis() > deadlineMs && matched.isNotEmpty()) break
+            val deadlineMs = System.currentTimeMillis() + 12_000L
+            for (batch in prioritized.chunked(2)) {
+                if (System.currentTimeMillis() > deadlineMs) break
                 coroutineScope {
                     batch.map { (catId, catName) ->
                         async(Dispatchers.IO) {
@@ -533,15 +554,26 @@ class XtreamClient(
         if (matched.isEmpty()) {
             val globalScanned = streamPlayerApiArray(normalizedAccount, "get_series") { fields ->
                 processSeriesFields(fields, "")
+                val exactReady = synchronized(matched) {
+                    matched.count { it.matchScore >= 96 && (!preferHindi || it.isHindiHint) } >= 3
+                }
+                !exactReady
             }
             if (globalScanned == 0 && categories.isNotEmpty()) {
                 val remaining = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = true).take(20)
                 val deadlineMs = System.currentTimeMillis() + 14_000L
-                for ((catId, catName) in remaining) {
-                    if (System.currentTimeMillis() > deadlineMs && matched.isNotEmpty()) break
-                    streamPlayerApiArray(normalizedAccount, "get_series", mapOf("category_id" to catId)) { fields ->
-                        processSeriesFields(fields, catName)
+                for (batch in remaining.chunked(2)) {
+                    if (System.currentTimeMillis() > deadlineMs) break
+                    coroutineScope {
+                        batch.map { (catId, catName) ->
+                            async(Dispatchers.IO) {
+                                streamPlayerApiArray(normalizedAccount, "get_series", mapOf("category_id" to catId)) { fields ->
+                                    processSeriesFields(fields, catName)
+                                }
+                            }
+                        }.awaitAll()
                     }
+                    if (synchronized(matched) { matched.isNotEmpty() }) break
                 }
             }
         }
@@ -554,23 +586,37 @@ class XtreamClient(
                         .thenByDescending { !nonTargetForeignCategoryRegex.containsMatchIn("${it.rawName} ${it.categoryName}") }
                         .thenByDescending { it.matchScore }
                 )
-                .take(5)
+                .take(4)
+        }
+
+        val parsedBySeriesId = mutableMapOf<String, ParsedSeriesInfo>()
+        for (batch in topSeries.chunked(2)) {
+            val batchResults = coroutineScope {
+                batch.map { s ->
+                    async(Dispatchers.IO) {
+                        val rawInfo = withTimeoutOrNull(5_000L) {
+                            callPlayerApi(normalizedAccount, "get_series_info", mapOf("series_id" to s.seriesId))
+                        }
+                        s.seriesId to rawInfo?.let { parseSeriesInfoResponse(normalizedAccount, it) }
+                    }
+                }.awaitAll()
+            }
+            batchResults.forEach { (sid, info) -> if (info != null) parsedBySeriesId[sid] = info }
         }
 
         val resolved = mutableListOf<ResolvedStream>()
         val targetYearNum = year.take(4).toIntOrNull()
 
         for (s in topSeries) {
-            val rawSeriesInfo = callPlayerApi(normalizedAccount, "get_series_info", mapOf("series_id" to s.seriesId)) ?: continue
-            val parsed = parseSeriesInfoResponse(normalizedAccount, rawSeriesInfo)
+            val parsed = parsedBySeriesId[s.seriesId] ?: continue
 
             var effectiveScore = s.matchScore
             if (tmdbId != null && parsed.tmdbId != null && tmdbId > 0 && parsed.tmdbId > 0) {
                 if (tmdbId == parsed.tmdbId) effectiveScore = 100
-                else if (s.matchScore < 94) continue
+                else if (s.matchScore < 82) continue
             }
             val infoYearNum = parsed.releaseYear.take(4).toIntOrNull()
-            if (effectiveScore < 98 && infoYearNum != null && targetYearNum != null && abs(infoYearNum - targetYearNum) > 2) {
+            if (effectiveScore < 88 && infoYearNum != null && targetYearNum != null && abs(infoYearNum - targetYearNum) > 10) {
                 continue
             }
 
@@ -787,7 +833,25 @@ class XtreamClient(
                 }
             }
             if (year4.length == 4 && l.contains(year4)) weight += 10
-            if (isSeries && (l.contains("web") || l.contains("netflix") || l.contains("prime") || l.contains("hotstar"))) weight += 4
+            if (isSeries) {
+                val isOttWebCat = l.contains("netflix") || l.contains("prime") || l.contains("amazon") ||
+                    l.contains("hotstar") || l.contains("disney") || l.contains("jio") ||
+                    l.contains("zee5") || l.contains("alt balaji") || l.contains("sony liv") ||
+                    l.contains("sonyliv") || l.contains("hbo") || l.contains("max") ||
+                    l.contains("apple tv") || l.contains("web series") || l.contains("web") ||
+                    l.contains("hindi series") || l.contains("hindi web") || l.contains("bollywood series") ||
+                    l.contains("multi language") || l.contains("multi-lang")
+                if (isOttWebCat) weight += 16
+                if (!l.contains("indiana") && (l.contains("srs | indian") || l.contains("in ◉ indian"))) weight += 10
+
+                val isDailySoapOrChannel = l.contains("colors") || l.contains("star plus") ||
+                    l.contains("zee tv") || l.contains("sony (set)") || l.contains("sony sab") ||
+                    l.contains("sab tv") || l.contains("mtv") || l.contains("reality") ||
+                    l.contains("soap") || l.contains("pakistani") || l.contains("24/7") ||
+                    l.contains("bangla") || l.contains("marathi") || l.contains("gujarati") ||
+                    l.contains("punjabi tv") || l.contains("bhojpuri") || l.contains("drama serial")
+                if (isDailySoapOrChannel) weight -= 16
+            }
             if (l.contains("cam")) weight -= 3
             if (l.contains("latest") || l.contains("new") || l.contains("2024") || l.contains("2025") || l.contains("2026") || l.contains("4k") || l.contains("fhd")) weight += 2
             weight
@@ -981,7 +1045,11 @@ class XtreamClient(
             if (primaryResp.isSuccessful) return primaryResp
             val code = primaryResp.code
             primaryResp.close()
-            if (code !in setOf(400, 403, 406, 503)) return null
+            if (code == 429) {
+                runCatching { Thread.sleep(350L) }
+            } else if (code !in setOf(400, 403, 406, 503)) {
+                return null
+            }
         }
         val fallbackReq = buildPlayerApiRequest(account, action, extraParams, FALLBACK_USER_AGENT) ?: return null
         val fallbackResp = runCatching { httpClient.newCall(fallbackReq).execute() }.getOrNull() ?: return null
@@ -1093,6 +1161,31 @@ class XtreamClient(
                 }
             }
             return trimmed
+        }
+
+        /**
+         * Extracts `(baseUrl, username, password)` if a user pasted a full Xtream M3U/API link
+         * like `http://host:port/get.php?username=USER&password=PASS&type=m3u_plus`.
+         */
+        fun extractCredentialsFromUrl(rawUrl: String): Triple<String, String, String>? {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isBlank() || !trimmed.contains("?")) return null
+            val candidate = if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+                trimmed
+            } else {
+                "http://$trimmed"
+            }
+            val parsed = candidate.toHttpUrlOrNull() ?: return null
+            val user = parsed.queryParameter("username")?.trim()
+                ?.ifBlank { parsed.queryParameter("user")?.trim() }
+                .orEmpty()
+            val pass = parsed.queryParameter("password")?.trim()
+                ?.ifBlank { parsed.queryParameter("pass")?.trim() }
+                .orEmpty()
+            if (user.isBlank() || pass.isBlank()) return null
+            val cleanBase = normalizeBaseUrl(candidate)
+            if (cleanBase.isBlank()) return null
+            return Triple(cleanBase, user, pass)
         }
     }
 }

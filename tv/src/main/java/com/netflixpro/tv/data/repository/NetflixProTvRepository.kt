@@ -414,14 +414,34 @@ class NetflixProTvRepository(
     }
 
     suspend fun getSavedPositionMs(mediaId: String): Long = appDao.getContinueWatchingById(mediaId)?.positionMs ?: 0L
+    suspend fun getContinueWatchingById(mediaId: String): ContinueWatchingItem? = appDao.getContinueWatchingById(mediaId)?.toContinueWatchingItem()
     suspend fun saveGistUrl(url: String): GistProviderBundle { settingsStore.saveGistUrl(url); cachedGistBundle = null; return syncGistBundle(true) }
     suspend fun resetGistUrl(): GistProviderBundle { settingsStore.resetGistUrl(); cachedGistBundle = null; return syncGistBundle(true) }
     suspend fun setGistEnabled(enabled: Boolean) { settingsStore.setGistEnabled(enabled); if (!enabled) cachedGistBundle = null }
     suspend fun setFilterDailySoaps(enabled: Boolean) { settingsStore.setFilterDailySoaps(enabled); tmdbClient.clearMemoryCache(); appDao.clearCatalogCache() }
     suspend fun setPreferHindiAudio(enabled: Boolean) { settingsStore.setPreferHindiAudio(enabled) }
-    suspend fun saveIndividualSource(entity: SavedSourceEntity) { if (entity.id == 0L) appDao.insertSavedSource(entity) else appDao.updateSavedSource(entity) }
-    suspend fun setSourceEnabled(id: Long, enabled: Boolean) = appDao.setSourceEnabled(id, enabled)
-    suspend fun deleteSavedSource(id: Long) = appDao.deleteSavedSource(id)
+    suspend fun saveIndividualSource(entity: SavedSourceEntity) {
+        val normalized = if (entity.engine == SourceEngine.XTREAM) {
+            val extracted = if (entity.username.isBlank() || entity.password.isBlank()) {
+                XtreamClient.extractCredentialsFromUrl(entity.url)
+            } else null
+            entity.copy(
+                url = extracted?.first ?: XtreamClient.normalizeBaseUrl(entity.url).ifBlank { entity.url.trim() },
+                username = entity.username.trim().ifBlank { extracted?.second.orEmpty() },
+                password = entity.password.trim().ifBlank { extracted?.third.orEmpty() }
+            )
+        } else entity
+        if (normalized.id == 0L) appDao.insertSavedSource(normalized) else appDao.updateSavedSource(normalized)
+        xtreamClient.clearMemoryCache()
+    }
+    suspend fun setSourceEnabled(id: Long, enabled: Boolean) {
+        appDao.setSourceEnabled(id, enabled)
+        xtreamClient.clearMemoryCache()
+    }
+    suspend fun deleteSavedSource(id: Long) {
+        appDao.deleteSavedSource(id)
+        xtreamClient.clearMemoryCache()
+    }
     fun trimTransientMemory() { tmdbClient.clearMemoryCache(); xtreamClient.clearMemoryCache(); stalkerClient.clearMemoryCache() }
     suspend fun clearCatalogCache() { cachedGistBundle = null; trimTransientMemory(); appDao.clearCatalogCache() }
 }

@@ -332,14 +332,27 @@ fun TvVideoPlayerScreen(
         }
     }
 
-    // Auto-select highest-priority non-failed stream as progressive sources arrive
-    LaunchedEffect(session.sessionId, session.streams, failedUrls) {
+    // Auto-select highest-priority non-failed stream as progressive sources arrive (prioritizing Xtream/Stalker IPTV over Stremio)
+    LaunchedEffect(session.sessionId, session.streams, failedUrls, session.isResolvingMore) {
         val currentUrl = activeStreamUrl
         val currentObj = session.streams.firstOrNull { it.url == currentUrl }
         val topWorking = session.streams.firstOrNull { it.url !in failedUrls }
+        val hasIptvReady = session.streams.any {
+            it.url !in failedUrls && (it.engine == SourceEngine.XTREAM || it.engine == SourceEngine.STALKER)
+        }
 
         if (currentUrl == null || currentUrl in failedUrls) {
             if (topWorking != null) {
+                // If only Stremio arrived in the first second while Xtream/Stalker IPTV is still scanning,
+                // wait briefly so IPTV starts cleanly on frame 1 without double-loading Stremio.
+                if (
+                    session.isResolvingMore &&
+                    !session.isLiveStream &&
+                    !hasIptvReady &&
+                    topWorking.engine == SourceEngine.STREMIO
+                ) {
+                    delay(2_200L)
+                }
                 playbackError = null
                 activeStreamUrl = topWorking.url
             }
@@ -349,18 +362,25 @@ fun TvVideoPlayerScreen(
             topWorking.url != currentUrl &&
             (topWorking.engine == SourceEngine.XTREAM || topWorking.engine == SourceEngine.STALKER) &&
             currentObj?.engine == SourceEngine.STREMIO &&
-            (!hasRenderedFirstFrame || isBuffering)
+            (
+                !hasRenderedFirstFrame ||
+                    isBuffering ||
+                    currentPosMs < 45_000L ||
+                    (topWorking.isHindiPriority && currentObj.isHindiPriority != true)
+                )
         ) {
             playbackError = null
             activeStreamUrl = topWorking.url
-            statusBannerText = "Switched to ${topWorking.engine.badge} (${topWorking.languageLabel}): ${topWorking.sourceName}"
+            statusBannerText = "Switched to ${topWorking.engine.badge} IPTV (${topWorking.languageLabel}): ${topWorking.sourceName}"
+            showHud = true
+            hudTrigger++
         }
 
-        val xtreamCount = session.streams.count { it.engine == SourceEngine.XTREAM }
-        if (xtreamCount > 0 && !announcedXtreamReady) {
+        val iptvCount = session.streams.count { it.engine == SourceEngine.XTREAM || it.engine == SourceEngine.STALKER }
+        if (iptvCount > 0 && !announcedXtreamReady) {
             announcedXtreamReady = true
-            if (activeStreamUrl != topWorking?.url && currentObj?.engine != SourceEngine.XTREAM) {
-                statusBannerText = "$xtreamCount Xtream IPTV source(s) ready • Press ▼ DOWN to switch"
+            if (activeStreamUrl != topWorking?.url && currentObj?.engine != SourceEngine.XTREAM && currentObj?.engine != SourceEngine.STALKER) {
+                statusBannerText = "$iptvCount IPTV source(s) ready • Press ▼ DOWN to switch"
                 showHud = true
                 hudTrigger++
             }
@@ -542,8 +562,8 @@ fun TvVideoPlayerScreen(
         exoPlayer.playWhenReady = true
     }
 
-    // Release player, audio enhancer, and OkHttp sockets immediately on exit
-    DisposableEffect(Unit) {
+    // Release player, audio enhancer, and OkHttp sockets immediately on exit or session swap
+    DisposableEffect(exoPlayer, playerHttpClient) {
         onDispose {
             runCatching {
                 onSaveProgress(exoPlayer.currentPosition, exoPlayer.duration.coerceAtLeast(0L))
@@ -1028,9 +1048,17 @@ fun TvVideoPlayerScreen(
                                 icon = Icons.Rounded.AspectRatio,
                                 text = "▲ UP: Size (${aspectMode.shortLabel})"
                             )
+                            val iptvReadyCount = session.streams.count {
+                                it.engine == SourceEngine.XTREAM || it.engine == SourceEngine.STALKER
+                            }
+                            val sourcesHint = if (iptvReadyCount > 0) {
+                                "▼ DOWN: Sources (${session.streams.size} • $iptvReadyCount IPTV) • Picture • Audio"
+                            } else {
+                                "▼ DOWN: Sources (${session.streams.size}) • Picture • Audio • CC"
+                            }
                             TvRemoteHint(
                                 icon = Icons.Rounded.Tune,
-                                text = "▼ DOWN: Sources (${session.streams.size}) • Picture • Audio • CC"
+                                text = sourcesHint
                             )
                         }
 
@@ -1078,8 +1106,15 @@ fun TvVideoPlayerScreen(
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             TvDrawerTab.entries.forEachIndexed { idx, tab ->
+                                val iptvCount = session.streams.count {
+                                    it.engine == SourceEngine.XTREAM || it.engine == SourceEngine.STALKER
+                                }
                                 val label = when (tab) {
-                                    TvDrawerTab.SOURCES -> "Sources (${session.streams.size})"
+                                    TvDrawerTab.SOURCES -> if (iptvCount > 0) {
+                                        "Sources (${session.streams.size} • $iptvCount IPTV)"
+                                    } else {
+                                        "Sources (${session.streams.size})"
+                                    }
                                     TvDrawerTab.PICTURE -> "Picture & Size"
                                     TvDrawerTab.AUDIO -> "Audio (${audioTracks.size})"
                                     TvDrawerTab.SUBTITLES -> "Subtitles (${subtitleTracks.size})"

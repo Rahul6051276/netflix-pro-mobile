@@ -36,6 +36,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.netflixpro.tv.data.model.EpisodeInfo
 import com.netflixpro.tv.data.model.MediaType
 import com.netflixpro.tv.ui.components.TvLaunchIntro
 import com.netflixpro.tv.ui.screens.TvCatalogGridScreen
@@ -132,7 +133,19 @@ private fun NetflixProTvAppRoot(
                                 }
                             },
                             onResumeContinueWatching = { cw ->
-                                viewModel.startPlayback(cw.mediaItem)
+                                val resumeEp = if (
+                                    cw.mediaItem.mediaType == MediaType.SERIES &&
+                                    cw.seasonNumber != null &&
+                                    cw.episodeNumber != null
+                                ) {
+                                    EpisodeInfo(
+                                        id = "${cw.mediaItem.id}_s${cw.seasonNumber}_e${cw.episodeNumber}",
+                                        seasonNumber = cw.seasonNumber,
+                                        episodeNumber = cw.episodeNumber,
+                                        title = cw.episodeTitle ?: "Episode ${cw.episodeNumber}"
+                                    )
+                                } else null
+                                viewModel.startPlayback(cw.mediaItem, episode = resumeEp)
                             },
                             onOpenDetails = { viewModel.openDetails(it) },
                             onToggleWatchlist = { viewModel.toggleWatchlist(it) },

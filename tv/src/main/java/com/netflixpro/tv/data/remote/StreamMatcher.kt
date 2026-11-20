@@ -193,7 +193,8 @@ object StreamMatcher {
         targetTitle: String,
         targetOriginalTitle: String = targetTitle,
         targetYear: String = "",
-        targetTmdbId: Int? = null
+        targetTmdbId: Int? = null,
+        isSeries: Boolean = false
     ): Int {
         if (targetTmdbId != null && candidateTmdbId != null && targetTmdbId > 0 && candidateTmdbId > 0) {
             if (targetTmdbId == candidateTmdbId) return 100
@@ -212,11 +213,15 @@ object StreamMatcher {
 
         val candYearNum = candidateYear.take(4).toIntOrNull() ?: extractYear(candidateRawName).toIntOrNull()
         val targetYearNum = targetYear.take(4).toIntOrNull()
-        if (candYearNum != null && targetYearNum != null && abs(candYearNum - targetYearNum) > 1) return 0
+        // For movies, enforce strict +/- 1 year tolerance; for multi-season web series, IPTV panels often
+        // stamp the latest season's air year (e.g. 2024/2025) while TMDB uses first_air_date (e.g. 2018).
+        val maxYearDelta = if (isSeries) 10 else 1
+        if (candYearNum != null && targetYearNum != null && abs(candYearNum - targetYearNum) > maxYearDelta) return 0
 
         val yearBonus = when {
             candYearNum != null && targetYearNum != null && candYearNum == targetYearNum -> 8
             candYearNum != null && targetYearNum != null && abs(candYearNum - targetYearNum) == 1 -> 4
+            isSeries && candYearNum != null && targetYearNum != null && candYearNum >= targetYearNum -> 2
             else -> 0
         }
 

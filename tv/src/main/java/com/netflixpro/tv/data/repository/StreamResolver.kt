@@ -50,22 +50,27 @@ class StreamResolver(
         savedSources: List<SavedSourceEntity>,
         preferHindi: Boolean
     ): Flow<ProgressiveStreamEvent> = channelFlow {
-        val seasonNum = episode?.seasonNumber
-        val episodeNum = episode?.episodeNumber
+        val seasonNum = episode?.seasonNumber ?: if (mediaItem.mediaType == MediaType.SERIES) 1 else null
+        val episodeNum = episode?.episodeNumber ?: if (mediaItem.mediaType == MediaType.SERIES) 1 else null
         val effectiveImdb = imdbId?.takeIf { it.startsWith("tt") } ?: mediaItem.imdbId
         val origLang = mediaItem.originalLanguage
 
         val xtreamAccounts = buildList {
             savedSources.filter { it.isEnabled && it.engine == SourceEngine.XTREAM }.forEach { s ->
-                val cleanUrl = XtreamClient.normalizeBaseUrl(s.url)
-                if (cleanUrl.isNotBlank() && s.username.isNotBlank() && s.password.isNotBlank()) {
+                val extracted = if (s.username.isBlank() || s.password.isBlank()) {
+                    XtreamClient.extractCredentialsFromUrl(s.url)
+                } else null
+                val cleanUrl = extracted?.first ?: XtreamClient.normalizeBaseUrl(s.url)
+                val finalUser = s.username.trim().ifBlank { extracted?.second.orEmpty() }
+                val finalPass = s.password.trim().ifBlank { extracted?.third.orEmpty() }
+                if (cleanUrl.isNotBlank() && finalUser.isNotBlank() && finalPass.isNotBlank()) {
                     add(
                         XtreamAccountConfig(
                             id = "saved_xtream_${s.id}",
                             name = s.label.ifBlank { "Xtream IPTV" },
                             baseUrl = cleanUrl,
-                            username = s.username.trim(),
-                            password = s.password.trim(),
+                            username = finalUser,
+                            password = finalPass,
                             fromGist = false,
                             enabled = true
                         )
@@ -237,7 +242,7 @@ class StreamResolver(
 
         xtreamAccounts.forEach { account ->
             jobs.add(launch {
-                val found = withTimeoutOrNull(28_000L) {
+                val found = withTimeoutOrNull(35_000L) {
                     if (mediaItem.mediaType == MediaType.SERIES && seasonNum != null && episodeNum != null) {
                         xtreamClient.resolveSeriesEpisodeStreams(
                             account, mediaItem.title, mediaItem.originalTitle, mediaItem.releaseYear,
