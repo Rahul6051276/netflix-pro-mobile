@@ -31,7 +31,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 class XtreamClient(
-    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 6, readSeconds = 25)
+    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 10, readSeconds = 25)
 ) {
     private val vodCatCache = LruCache<String, Pair<Long, Map<String, String>>>(6)
     private val seriesCatCache = LruCache<String, Pair<Long, Map<String, String>>>(6)
@@ -59,10 +59,6 @@ class XtreamClient(
         liveCatCache.evictAll()
     }
 
-    /**
-     * Fetches Live TV categories and channels from Xtream (`get_live_categories` + `get_live_streams`),
-     * prioritizing Indian/Hindi/Sports/Movies/News/Entertainment categories first for TV browsing.
-     */
     suspend fun fetchLiveTvCategories(
         account: XtreamAccountConfig,
         maxCategories: Int = 8,
@@ -329,14 +325,15 @@ class XtreamClient(
             return true
         }
 
+        // Phase 1: Fast parallel category scan in batches of 3 (matching mobile speed)
         if (categories.size >= 8) {
             val prioritized = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false, targetYear = year)
                 .filter { (_, catName) -> !nonTargetForeignCategoryRegex.containsMatchIn(catName) }
-                .take(20)
+                .take(18)
 
-            val deadlineMs = System.currentTimeMillis() + 14_000L
-            for (batch in prioritized.chunked(2)) {
-                if (System.currentTimeMillis() > deadlineMs) break
+            val deadlineMs = System.currentTimeMillis() + 12_000L
+            for (batch in prioritized.chunked(3)) {
+                if (System.currentTimeMillis() > deadlineMs && rawCandidates.isNotEmpty()) break
                 coroutineScope {
                     batch.map { (catId, catName) ->
                         async(Dispatchers.IO) {
@@ -355,19 +352,16 @@ class XtreamClient(
             }
         }
 
+        // Phase 2: Full-catalog streaming fallback (does NOT stop prematurely on weak matches)
         if (rawCandidates.isEmpty()) {
             val globalScanned = streamPlayerApiArray(normalizedAccount, "get_vod_streams") { fields ->
                 processVodFields(fields, "")
-                val exactReady = synchronized(rawCandidates) {
-                    rawCandidates.count { it.matchScore >= 96 && (!preferHindi || it.isHindiHint) } >= 3
-                }
-                !exactReady
             }
             if (globalScanned == 0 && categories.isNotEmpty()) {
-                val remaining = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false, targetYear = year).take(22)
-                val deadlineMs = System.currentTimeMillis() + 14_000L
-                for (batch in remaining.chunked(2)) {
-                    if (System.currentTimeMillis() > deadlineMs) break
+                val remaining = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false, targetYear = year).take(24)
+                val deadlineMs = System.currentTimeMillis() + 15_000L
+                for (batch in remaining.chunked(3)) {
+                    if (System.currentTimeMillis() > deadlineMs && rawCandidates.isNotEmpty()) break
                     coroutineScope {
                         batch.map { (catId, catName) ->
                             async(Dispatchers.IO) {
@@ -377,7 +371,10 @@ class XtreamClient(
                             }
                         }.awaitAll()
                     }
-                    if (synchronized(rawCandidates) { rawCandidates.isNotEmpty() }) break
+                    val hasStrong = synchronized(rawCandidates) {
+                        rawCandidates.any { (preferHindi && it.isHindiHint && it.matchScore >= 90) || (!preferHindi && it.matchScore >= 95) }
+                    }
+                    if (hasStrong) break
                 }
             }
         }
@@ -394,7 +391,7 @@ class XtreamClient(
         }
 
         val infoByStreamId = coroutineScope {
-            topCandidates.take(2).map { cand ->
+            topCandidates.take(3).map { cand ->
                 async(Dispatchers.IO) {
                     cand.streamId to withTimeoutOrNull(3_500L) { fetchVodInfo(normalizedAccount, cand.streamId) }
                 }
@@ -527,14 +524,15 @@ class XtreamClient(
             return true
         }
 
+        // Phase 1: Fast parallel category scan in batches of 3
         if (categories.size >= 8) {
             val prioritized = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = true)
                 .filter { (_, catName) -> !nonTargetForeignCategoryRegex.containsMatchIn(catName) }
-                .take(16)
+                .take(18)
 
             val deadlineMs = System.currentTimeMillis() + 12_000L
-            for (batch in prioritized.chunked(2)) {
-                if (System.currentTimeMillis() > deadlineMs) break
+            for (batch in prioritized.chunked(3)) {
+                if (System.currentTimeMillis() > deadlineMs && matched.isNotEmpty()) break
                 coroutineScope {
                     batch.map { (catId, catName) ->
                         async(Dispatchers.IO) {
@@ -551,19 +549,16 @@ class XtreamClient(
             }
         }
 
+        // Phase 2: Full-catalog streaming fallback
         if (matched.isEmpty()) {
             val globalScanned = streamPlayerApiArray(normalizedAccount, "get_series") { fields ->
                 processSeriesFields(fields, "")
-                val exactReady = synchronized(matched) {
-                    matched.count { it.matchScore >= 96 && (!preferHindi || it.isHindiHint) } >= 3
-                }
-                !exactReady
             }
             if (globalScanned == 0 && categories.isNotEmpty()) {
-                val remaining = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = true).take(20)
-                val deadlineMs = System.currentTimeMillis() + 14_000L
-                for (batch in remaining.chunked(2)) {
-                    if (System.currentTimeMillis() > deadlineMs) break
+                val remaining = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = true).take(22)
+                val deadlineMs = System.currentTimeMillis() + 15_000L
+                for (batch in remaining.chunked(3)) {
+                    if (System.currentTimeMillis() > deadlineMs && matched.isNotEmpty()) break
                     coroutineScope {
                         batch.map { (catId, catName) ->
                             async(Dispatchers.IO) {
@@ -573,7 +568,10 @@ class XtreamClient(
                             }
                         }.awaitAll()
                     }
-                    if (synchronized(matched) { matched.isNotEmpty() }) break
+                    val hasStrongMatch = synchronized(matched) {
+                        matched.any { (preferHindi && it.isHindiHint && it.matchScore >= 90) || (!preferHindi && it.matchScore >= 95) }
+                    }
+                    if (hasStrongMatch) break
                 }
             }
         }
@@ -586,15 +584,15 @@ class XtreamClient(
                         .thenByDescending { !nonTargetForeignCategoryRegex.containsMatchIn("${it.rawName} ${it.categoryName}") }
                         .thenByDescending { it.matchScore }
                 )
-                .take(4)
+                .take(5)
         }
 
         val parsedBySeriesId = mutableMapOf<String, ParsedSeriesInfo>()
-        for (batch in topSeries.chunked(2)) {
+        for (batch in topSeries.chunked(3)) {
             val batchResults = coroutineScope {
                 batch.map { s ->
                     async(Dispatchers.IO) {
-                        val rawInfo = withTimeoutOrNull(5_000L) {
+                        val rawInfo = withTimeoutOrNull(6_000L) {
                             callPlayerApi(normalizedAccount, "get_series_info", mapOf("series_id" to s.seriesId))
                         }
                         s.seriesId to rawInfo?.let { parseSeriesInfoResponse(normalizedAccount, it) }
@@ -796,14 +794,13 @@ class XtreamClient(
         preferHindi: Boolean,
         isSeries: Boolean,
         targetYear: String = ""
-    ): List<Map.Entry<String, String>> {
+    ): List> {
         val lang = originalLanguage.trim().lowercase()
         val year4 = targetYear.trim().take(4)
         return categories.entries.sortedByDescending { (_, catName) ->
             val l = catName.lowercase()
             var weight = 0
             if (nonTargetForeignCategoryRegex.containsMatchIn(catName)) weight -= 20
-            // Avoid actor/franchise/show collections ("INDIANA JONES", "INDIAN IDOL", "BOLLYWOOD BEAUTIES") crowding out main VOD categories
             val isFalseCollection = l.contains("indiana jones") ||
                 l.contains("indian idol") ||
                 l.contains("collection") ||
@@ -1146,7 +1143,7 @@ class XtreamClient(
     companion object {
         const val PRIMARY_USER_AGENT = "IPTVSmartersPro/3.0"
         private const val FALLBACK_USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14; TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 
         fun normalizeBaseUrl(raw: String): String {
             var trimmed = raw.trim()
@@ -1163,10 +1160,6 @@ class XtreamClient(
             return trimmed
         }
 
-        /**
-         * Extracts `(baseUrl, username, password)` if a user pasted a full Xtream M3U/API link
-         * like `http://host:port/get.php?username=USER&password=PASS&type=m3u_plus`.
-         */
         fun extractCredentialsFromUrl(rawUrl: String): Triple<String, String, String>? {
             val trimmed = rawUrl.trim()
             if (trimmed.isBlank() || !trimmed.contains("?")) return null
