@@ -325,7 +325,6 @@ class XtreamClient(
             return true
         }
 
-        // Phase 1: Fast parallel category scan in batches of 3 (matching mobile speed)
         if (categories.size >= 8) {
             val prioritized = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false, targetYear = year)
                 .filter { (_, catName) -> !nonTargetForeignCategoryRegex.containsMatchIn(catName) }
@@ -352,7 +351,6 @@ class XtreamClient(
             }
         }
 
-        // Phase 2: Full-catalog streaming fallback (does NOT stop prematurely on weak matches)
         if (rawCandidates.isEmpty()) {
             val globalScanned = streamPlayerApiArray(normalizedAccount, "get_vod_streams") { fields ->
                 processVodFields(fields, "")
@@ -524,7 +522,6 @@ class XtreamClient(
             return true
         }
 
-        // Phase 1: Fast parallel category scan in batches of 3
         if (categories.size >= 8) {
             val prioritized = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = true)
                 .filter { (_, catName) -> !nonTargetForeignCategoryRegex.containsMatchIn(catName) }
@@ -549,7 +546,6 @@ class XtreamClient(
             }
         }
 
-        // Phase 2: Full-catalog streaming fallback
         if (matched.isEmpty()) {
             val globalScanned = streamPlayerApiArray(normalizedAccount, "get_series") { fields ->
                 processSeriesFields(fields, "")
@@ -877,32 +873,33 @@ class XtreamClient(
     }
 
     private fun parseCategoryMapJson(raw: String): Map<String, String> {
-    return runCatching> {
-        val cleaned = raw.trim().removePrefix("\uFEFF")
-        buildMap {
-            when {
-                cleaned.startsWith("[") -> {
-                    val arr = JSONArray(cleaned)
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        val id = obj.optString("category_id").trim()
-                        val name = obj.optString("category_name").trim()
-                        if (id.isNotBlank() && name.isNotBlank()) put(id, name)
+        return runCatching> {
+            val cleaned = raw.trim().removePrefix("\uFEFF")
+            buildMap {
+                when {
+                    cleaned.startsWith("[") -> {
+                        val arr = JSONArray(cleaned)
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val id = obj.optString("category_id").trim()
+                            val name = obj.optString("category_name").trim()
+                            if (id.isNotBlank() && name.isNotBlank()) put(id, name)
+                        }
                     }
-                }
-                cleaned.startsWith("{") -> {
-                    val root = JSONObject(cleaned)
-                    val keys = root.keys()
-                    while (keys.hasNext()) {
-                        val obj = root.optJSONObject(keys.next()) ?: continue
-                        val id = obj.optString("category_id").trim()
-                        val name = obj.optString("category_name").trim()
-                        if (id.isNotBlank() && name.isNotBlank()) put(id, name)
+                    cleaned.startsWith("{") -> {
+                        val root = JSONObject(cleaned)
+                        val keys = root.keys()
+                        while (keys.hasNext()) {
+                            val obj = root.optJSONObject(keys.next()) ?: continue
+                            val id = obj.optString("category_id").trim()
+                            val name = obj.optString("category_name").trim()
+                            if (id.isNotBlank() && name.isNotBlank()) put(id, name)
+                        }
                     }
                 }
             }
-        }
-    }.getOrDefault(emptyMap())
+        }.getOrDefault(emptyMap())
+    }
 
     private fun streamPlayerApiArray(
         account: XtreamAccountConfig,

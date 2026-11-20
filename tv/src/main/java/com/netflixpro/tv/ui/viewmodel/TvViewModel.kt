@@ -20,7 +20,6 @@ import com.netflixpro.tv.data.model.MediaItem
 import com.netflixpro.tv.data.model.MediaType
 import com.netflixpro.tv.data.model.PlaybackSession
 import com.netflixpro.tv.data.model.SortOption
-import com.netflixpro.tv.data.model.SourceEngine
 import com.netflixpro.tv.data.remote.GistSourceClient
 import com.netflixpro.tv.data.remote.StalkerClient
 import com.netflixpro.tv.data.remote.StremioClient
@@ -570,6 +569,11 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
                         current.streams
                     }
 
+                    val currentActiveUrl = current.streams.getOrNull(current.activeStreamIndex)?.url
+                    val updatedIndex = if (currentActiveUrl != null) {
+                        merged.indexOfFirst { it.url == currentActiveUrl }.takeIf { it >= 0 } ?: 0
+                    } else 0
+
                     val errorMsg = if (event.isFinished && merged.isEmpty()) {
                         "No playable stream matched '${item.title}'. Check active Xtream/Stalker/Stremio sources in Settings."
                     } else null
@@ -577,7 +581,7 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
                     state.copy(
                         playbackSession = current.copy(
                             streams = merged,
-                            activeStreamIndex = 0,
+                            activeStreamIndex = updatedIndex,
                             isResolvingMore = !event.isFinished,
                             resolutionStatus = event.statusMessage.ifBlank { current.resolutionStatus },
                             completedSources = event.completedSources,
