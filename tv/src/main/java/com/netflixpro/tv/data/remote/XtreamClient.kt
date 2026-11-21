@@ -31,15 +31,12 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 class XtreamClient(
-    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 12, readSeconds = 35)
+    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 6, readSeconds = 25)
 ) {
     private val vodCatCache = LruCache<String, Pair<Long, Map<String, String>>>(6)
     private val seriesCatCache = LruCache<String, Pair<Long, Map<String, String>>>(6)
     private val liveCatCache = LruCache<String, Pair<Long, Map<String, String>>>(6)
-    private val lastNoteByAccount = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val categoryTtlMs = TimeUnit.MINUTES.toMillis(15)
-
-    fun lastDiagnosticNote(accountId: String): String? = lastNoteByAccount[accountId]
 
     private val validExtensionRegex = Regex("^[a-zA-Z0-9]{2,5}$")
     private val explicitSeasonInNameRegex = Regex("\\b(?:season|s)\\s*0?(\\d{1,2})\\b", RegexOption.IGNORE_CASE)
@@ -273,7 +270,6 @@ class XtreamClient(
     ): List<ResolvedStream> = withContext(Dispatchers.IO) {
         val normalizedAccount = account.copy(baseUrl = normalizeBaseUrl(account.baseUrl))
         if (normalizedAccount.baseUrl.isBlank()) return@withContext emptyList()
-        lastNoteByAccount.remove(account.id)
 
         val categories = fetchCategoryMap(normalizedAccount, isSeries = false)
         val rawCandidates = java.util.Collections.synchronizedList(mutableListOf<VodCandidate>())
@@ -338,7 +334,7 @@ class XtreamClient(
                 .filter { (_, catName) -> !nonTargetForeignCategoryRegex.containsMatchIn(catName) }
                 .take(20)
 
-            val deadlineMs = System.currentTimeMillis() + 20_000L
+            val deadlineMs = System.currentTimeMillis() + 14_000L
             for (batch in prioritized.chunked(2)) {
                 if (System.currentTimeMillis() > deadlineMs) break
                 coroutineScope {
@@ -369,7 +365,7 @@ class XtreamClient(
             }
             if (globalScanned == 0 && categories.isNotEmpty()) {
                 val remaining = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false, targetYear = year).take(22)
-                val deadlineMs = System.currentTimeMillis() + 18_000L
+                val deadlineMs = System.currentTimeMillis() + 14_000L
                 for (batch in remaining.chunked(2)) {
                     if (System.currentTimeMillis() > deadlineMs) break
                     coroutineScope {
@@ -467,7 +463,6 @@ class XtreamClient(
     ): List<ResolvedStream> = withContext(Dispatchers.IO) {
         val normalizedAccount = account.copy(baseUrl = normalizeBaseUrl(account.baseUrl))
         if (normalizedAccount.baseUrl.isBlank()) return@withContext emptyList()
-        lastNoteByAccount.remove(account.id)
 
         val categories = fetchCategoryMap(normalizedAccount, isSeries = true)
 
@@ -537,7 +532,7 @@ class XtreamClient(
                 .filter { (_, catName) -> !nonTargetForeignCategoryRegex.containsMatchIn(catName) }
                 .take(16)
 
-            val deadlineMs = System.currentTimeMillis() + 18_000L
+            val deadlineMs = System.currentTimeMillis() + 12_000L
             for (batch in prioritized.chunked(2)) {
                 if (System.currentTimeMillis() > deadlineMs) break
                 coroutineScope {
@@ -566,7 +561,7 @@ class XtreamClient(
             }
             if (globalScanned == 0 && categories.isNotEmpty()) {
                 val remaining = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = true).take(20)
-                val deadlineMs = System.currentTimeMillis() + 18_000L
+                val deadlineMs = System.currentTimeMillis() + 14_000L
                 for (batch in remaining.chunked(2)) {
                     if (System.currentTimeMillis() > deadlineMs) break
                     coroutineScope {
@@ -808,6 +803,7 @@ class XtreamClient(
             val l = catName.lowercase()
             var weight = 0
             if (nonTargetForeignCategoryRegex.containsMatchIn(catName)) weight -= 20
+            // Avoid actor/franchise/show collections ("INDIANA JONES", "INDIAN IDOL", "BOLLYWOOD BEAUTIES") crowding out main VOD categories
             val isFalseCollection = l.contains("indiana jones") ||
                 l.contains("indian idol") ||
                 l.contains("collection") ||
@@ -1044,17 +1040,11 @@ class XtreamClient(
         extraParams: Map<String, String> = emptyMap()
     ): Response? {
         val primaryReq = buildPlayerApiRequest(account, action, extraParams, PRIMARY_USER_AGENT) ?: return null
-        val primaryResp = try {
-            httpClient.newCall(primaryReq).execute()
-        } catch (e: Exception) {
-            lastNoteByAccount[account.id] = shortNetError(e)
-            null
-        }
+        val primaryResp = runCatching { httpClient.newCall(primaryReq).execute() }.getOrNull()
         if (primaryResp != null) {
             if (primaryResp.isSuccessful) return primaryResp
             val code = primaryResp.code
             primaryResp.close()
-            lastNoteByAccount[account.id] = "HTTP $code"
             if (code == 429) {
                 runCatching { Thread.sleep(350L) }
             } else if (code !in setOf(400, 403, 406, 503)) {
@@ -1062,25 +1052,12 @@ class XtreamClient(
             }
         }
         val fallbackReq = buildPlayerApiRequest(account, action, extraParams, FALLBACK_USER_AGENT) ?: return null
-        val fallbackResp = try {
-            httpClient.newCall(fallbackReq).execute()
-        } catch (e: Exception) {
-            lastNoteByAccount[account.id] = shortNetError(e)
-            return null
-        }
+        val fallbackResp = runCatching { httpClient.newCall(fallbackReq).execute() }.getOrNull() ?: return null
         if (!fallbackResp.isSuccessful) {
-            lastNoteByAccount[account.id] = "HTTP ${fallbackResp.code}"
             fallbackResp.close()
             return null
         }
         return fallbackResp
-    }
-
-    private fun shortNetError(e: Exception): String = when (e) {
-        is java.net.SocketTimeoutException -> "timeout on TV network"
-        is java.net.UnknownHostException -> "DNS blocked/unreachable"
-        is java.net.ConnectException -> "connection refused"
-        else -> e.javaClass.simpleName
     }
 
     private fun callPlayerApi(
