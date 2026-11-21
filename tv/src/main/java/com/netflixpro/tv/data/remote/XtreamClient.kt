@@ -31,7 +31,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 class XtreamClient(
-    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 6, readSeconds = 25)
+    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 12, readSeconds = 35)
 ) {
     private val vodCatCache = LruCache<String, Pair<Long, Map<String, String>>>(6)
     private val seriesCatCache = LruCache<String, Pair<Long, Map<String, String>>>(6)
@@ -272,6 +272,13 @@ class XtreamClient(
         if (normalizedAccount.baseUrl.isBlank()) return@withContext emptyList()
 
         val categories = fetchCategoryMap(normalizedAccount, isSeries = false)
+        val compiledTarget = StreamMatcher.compileTarget(
+            targetTitle = title,
+            targetOriginalTitle = originalTitle,
+            targetYear = year,
+            targetTmdbId = tmdbId,
+            isSeries = false
+        )
         val rawCandidates = java.util.Collections.synchronizedList(mutableListOf<VodCandidate>())
 
         fun processVodFields(fields: Map<String, String>, fallbackCategoryName: String): Boolean {
@@ -291,10 +298,7 @@ class XtreamClient(
                 candidateRawName = rawName,
                 candidateYear = entryYear,
                 candidateTmdbId = entryTmdb,
-                targetTitle = title,
-                targetOriginalTitle = originalTitle,
-                targetYear = year,
-                targetTmdbId = tmdbId
+                target = compiledTarget
             )
             if (matchScore < 72) return true
 
@@ -334,7 +338,7 @@ class XtreamClient(
                 .filter { (_, catName) -> !nonTargetForeignCategoryRegex.containsMatchIn(catName) }
                 .take(20)
 
-            val deadlineMs = System.currentTimeMillis() + 14_000L
+            val deadlineMs = System.currentTimeMillis() + 22_000L
             for (batch in prioritized.chunked(2)) {
                 if (System.currentTimeMillis() > deadlineMs) break
                 coroutineScope {
@@ -365,7 +369,7 @@ class XtreamClient(
             }
             if (globalScanned == 0 && categories.isNotEmpty()) {
                 val remaining = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = false, targetYear = year).take(22)
-                val deadlineMs = System.currentTimeMillis() + 14_000L
+                val deadlineMs = System.currentTimeMillis() + 20_000L
                 for (batch in remaining.chunked(2)) {
                     if (System.currentTimeMillis() > deadlineMs) break
                     coroutineScope {
@@ -465,6 +469,13 @@ class XtreamClient(
         if (normalizedAccount.baseUrl.isBlank()) return@withContext emptyList()
 
         val categories = fetchCategoryMap(normalizedAccount, isSeries = true)
+        val compiledTarget = StreamMatcher.compileTarget(
+            targetTitle = title,
+            targetOriginalTitle = originalTitle,
+            targetYear = year,
+            targetTmdbId = tmdbId,
+            isSeries = true
+        )
 
         data class MatchedSeries(
             val seriesId: String,
@@ -493,11 +504,7 @@ class XtreamClient(
                 candidateRawName = rawName,
                 candidateYear = entryYear,
                 candidateTmdbId = entryTmdb,
-                targetTitle = title,
-                targetOriginalTitle = originalTitle,
-                targetYear = year,
-                targetTmdbId = tmdbId,
-                isSeries = true
+                target = compiledTarget
             )
             if (score < 72) return true
 
@@ -532,7 +539,7 @@ class XtreamClient(
                 .filter { (_, catName) -> !nonTargetForeignCategoryRegex.containsMatchIn(catName) }
                 .take(16)
 
-            val deadlineMs = System.currentTimeMillis() + 12_000L
+            val deadlineMs = System.currentTimeMillis() + 20_000L
             for (batch in prioritized.chunked(2)) {
                 if (System.currentTimeMillis() > deadlineMs) break
                 coroutineScope {
@@ -561,7 +568,7 @@ class XtreamClient(
             }
             if (globalScanned == 0 && categories.isNotEmpty()) {
                 val remaining = orderCategoriesForSearch(categories, originalLanguage, preferHindi, isSeries = true).take(20)
-                val deadlineMs = System.currentTimeMillis() + 14_000L
+                val deadlineMs = System.currentTimeMillis() + 20_000L
                 for (batch in remaining.chunked(2)) {
                     if (System.currentTimeMillis() > deadlineMs) break
                     coroutineScope {

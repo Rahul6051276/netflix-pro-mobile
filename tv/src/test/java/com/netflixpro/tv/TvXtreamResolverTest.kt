@@ -61,6 +61,27 @@ class TvXtreamResolverTest {
     }
 
     @Test
+    fun `compiled target preserves typo and acronym matching at high speed`() {
+        val chhaavaTarget = StreamMatcher.compileTarget("Chhaava", "Chhaava", "2025")
+        assertTrue(StreamMatcher.scoreCandidate("IN - Chhaava (2025) [Hindi]", "2025", null, chhaavaTarget) >= 90)
+        assertTrue(StreamMatcher.scoreCandidate("IN - Chaava (2025) [Hindi]", "2025", null, chhaavaTarget) >= 85)
+
+        val kgfTarget = StreamMatcher.compileTarget("K.G.F: Chapter 2", "K.G.F: Chapter 2", "2022")
+        assertTrue(StreamMatcher.scoreCandidate("IN - K G F 2 (2022) Hindi", "2022", null, kgfTarget) >= 85)
+
+        val t0 = System.currentTimeMillis()
+        var nonMatchHits = 0
+        for (i in 0 until 50_000) {
+            if (StreamMatcher.scoreCandidate("EN - Unrelated Movie Title #$i (2023)", "2023", null, chhaavaTarget) > 0) {
+                nonMatchHits++
+            }
+        }
+        val elapsedMs = System.currentTimeMillis() - t0
+        assertEquals(0, nonMatchHits)
+        assertTrue("Expected 50,000 non-matches to scan in < 1500ms, took ${elapsedMs}ms", elapsedMs < 1500L)
+    }
+
+    @Test
     fun `optional live tv gist diagnostic`() = runBlocking {
         if (System.getenv("DIAG_TV_GIST") != "1") return@runBlocking
         val gistClient = GistSourceClient()
