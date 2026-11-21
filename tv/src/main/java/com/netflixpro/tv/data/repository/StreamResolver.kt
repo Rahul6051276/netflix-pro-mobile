@@ -271,13 +271,7 @@ class StreamResolver(
                         )
                     }
                 }.orEmpty()
-                val label = if (found.isEmpty()) {
-                    val diag = xtreamClient.lastDiagnosticNote(account.id)
-                    if (!diag.isNullOrBlank()) "${account.name} [$diag]" else account.name
-                } else {
-                    account.name
-                }
-                verifyAndEmit(label, SourceEngine.XTREAM, found)
+                verifyAndEmit(account.name, SourceEngine.XTREAM, found)
             })
         }
 
