@@ -142,6 +142,7 @@ object CatalogTaxonomy {
         OttPlatform(220, "JioCinema", "JIO", 0xFFD9008D),
         OttPlatform(237, "SonyLIV", "LIV", 0xFF00B4D8),
         OttPlatform(232, "ZEE5", "Z5", 0xFF8230C6),
+        OttPlatform(515, "MX Player", "MX", 0xFF1D4ED8),
         OttPlatform(350, "Apple TV+", "TV+", 0xFF52525B),
         OttPlatform(1899, "Max / HBO", "MAX", 0xFF002BE7, region = "US")
     )

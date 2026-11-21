@@ -118,6 +118,9 @@ class NetflixProRepository(
             val zee5Job = async {
                 tmdbClient.discoverByOttPlatform(232, "IN", SortOption.POPULAR, prefs.filterDailySoaps)
             }
+            val mxPlayerJob = async {
+                tmdbClient.discoverByOttPlatform(515, "IN", SortOption.POPULAR, prefs.filterDailySoaps)
+            }
             val appleTvJob = async {
                 tmdbClient.discoverByOttPlatform(350, "IN", SortOption.POPULAR, prefs.filterDailySoaps)
             }
@@ -138,6 +141,7 @@ class NetflixProRepository(
             val jioCinemaHits = jioCinemaJob.await()
             val sonyLivHits = sonyLivJob.await()
             val zee5Hits = zee5Job.await()
+            val mxPlayerHits = mxPlayerJob.await()
             val appleTvHits = appleTvJob.await()
             val maxHboHits = maxHboJob.await()
             val gist = gistDeferred.await()
@@ -216,7 +220,7 @@ class NetflixProRepository(
                     add(
                         CatalogRow(
                             id = "ott_netflix",
-                            title = "Latest Netflix Blockbusters",
+                            title = "Netflix • Hindi, South & English",
                             items = netflixHits,
                             style = com.example.data.model.CatalogRowStyle.SPOTLIGHT_TALL,
                             eyebrow = "NETFLIX ORIGINALS & HITS",
@@ -228,10 +232,11 @@ class NetflixProRepository(
                     add(
                         CatalogRow(
                             id = "ott_prime",
-                            title = "Amazon Prime Video Hits",
+                            title = "Amazon Prime Video • Hindi, South & English",
                             items = primeHits,
                             style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
-                            eyebrow = "PRIME ORIGINALS & MOVIES"
+                            eyebrow = "PRIME ORIGINALS & MOVIES",
+                            showNewBadge = true
                         )
                     )
                 }
@@ -239,10 +244,10 @@ class NetflixProRepository(
                     add(
                         CatalogRow(
                             id = "trending_hindi_series",
-                            title = "Trending Hindi Web Series",
+                            title = "Trending Hindi Web Series (Top 10)",
                             items = hindiWebSeries,
                             style = com.example.data.model.CatalogRowStyle.TOP_10_NUMBERED,
-                            eyebrow = "TOP 10 SERIES IN INDIA TODAY"
+                            eyebrow = "TOP 10 OTT WEB SERIES IN INDIA"
                         )
                     )
                 }
@@ -250,10 +255,10 @@ class NetflixProRepository(
                     add(
                         CatalogRow(
                             id = "ott_hotstar",
-                            title = "Disney+ Hotstar Specials",
+                            title = "Disney+ Hotstar • Hindi, South & English",
                             items = hotstarHits,
                             style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
-                            eyebrow = "HOTSTAR SPECIALS"
+                            eyebrow = "HOTSTAR SPECIALS & MOVIES"
                         )
                     )
                 }
@@ -261,7 +266,7 @@ class NetflixProRepository(
                     add(
                         CatalogRow(
                             id = "ott_jiocinema",
-                            title = "JioCinema Hits",
+                            title = "JioCinema • Hindi, South & English",
                             items = jioCinemaHits,
                             style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
                             eyebrow = "JIOCINEMA EXCLUSIVE"
@@ -272,10 +277,11 @@ class NetflixProRepository(
                     add(
                         CatalogRow(
                             id = "ott_sonyliv",
-                            title = "SonyLIV Originals",
+                            title = "SonyLIV • Hindi, South & English",
                             items = sonyLivHits,
                             style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
-                            eyebrow = "CRITICALLY ACCLAIMED"
+                            eyebrow = "SONYLIV ORIGINALS & MOVIES",
+                            showNewBadge = true
                         )
                     )
                 }
@@ -283,10 +289,23 @@ class NetflixProRepository(
                     add(
                         CatalogRow(
                             id = "ott_zee5",
-                            title = "ZEE5 Hits",
+                            title = "ZEE5 • Hindi, South & English",
                             items = zee5Hits,
                             style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
-                            eyebrow = "ZEE5 ORIGINALS"
+                            eyebrow = "ZEE5 ORIGINALS & MOVIES",
+                            showNewBadge = true
+                        )
+                    )
+                }
+                if (mxPlayerHits.isNotEmpty()) {
+                    add(
+                        CatalogRow(
+                            id = "ott_mxplayer",
+                            title = "Amazon MX Player • Hindi, South & English",
+                            items = mxPlayerHits,
+                            style = com.example.data.model.CatalogRowStyle.STANDARD_POSTER,
+                            eyebrow = "MX PLAYER ORIGINALS & MOVIES",
+                            showNewBadge = true
                         )
                     )
                 }
@@ -437,13 +456,18 @@ class NetflixProRepository(
         (tmdbResults + localMatches).distinctBy { it.id }
     }
 
-    suspend fun discoverByOtt(platform: OttPlatform, sortOption: SortOption): List<MediaItem> {
+    suspend fun discoverByOtt(
+        platform: OttPlatform,
+        sortOption: SortOption,
+        mediaTypeFilter: MediaType? = null
+    ): List<MediaItem> {
         val prefs = settingsStore.currentPreferences()
         return tmdbClient.discoverByOttPlatform(
             providerId = platform.id,
             region = platform.region,
             sortOption = sortOption,
-            filterSoaps = prefs.filterDailySoaps
+            filterSoaps = prefs.filterDailySoaps,
+            mediaTypeFilter = mediaTypeFilter
         )
     }
 

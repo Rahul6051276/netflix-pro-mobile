@@ -81,6 +81,7 @@ private val postHubOttRowIds = setOf(
     "ott_jiocinema",
     "ott_sonyliv",
     "ott_zee5",
+    "ott_mxplayer",
     "ott_appletv",
     "ott_max"
 )
