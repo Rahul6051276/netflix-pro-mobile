@@ -140,24 +140,29 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
         TvCatalogFilter("bollywood", "Bollywood Latest"),
         TvCatalogFilter("south", "South Hindi Dubbed"),
         TvCatalogFilter("hollywood", "Hollywood Latest"),
+        TvCatalogFilter("netflix", "Netflix", ottPlatformId = 8),
+        TvCatalogFilter("prime", "Prime Video", ottPlatformId = 119),
+        TvCatalogFilter("hotstar", "Hotstar", ottPlatformId = 122),
+        TvCatalogFilter("jiocinema", "JioCinema", ottPlatformId = 220),
+        TvCatalogFilter("sonyliv", "SonyLIV", ottPlatformId = 237),
+        TvCatalogFilter("zee5", "ZEE5", ottPlatformId = 232),
+        TvCatalogFilter("mxplayer", "MX Player", ottPlatformId = 515),
         TvCatalogFilter("action", "Action", genreId = 28),
         TvCatalogFilter("thriller", "Thriller", genreId = 53),
         TvCatalogFilter("crime", "Crime", genreId = 80),
         TvCatalogFilter("comedy", "Comedy", genreId = 35),
-        TvCatalogFilter("scifi", "Sci-Fi", genreId = 878),
-        TvCatalogFilter("netflix", "Netflix", ottPlatformId = 8),
-        TvCatalogFilter("prime", "Prime Video", ottPlatformId = 119),
-        TvCatalogFilter("hotstar", "Hotstar", ottPlatformId = 122)
+        TvCatalogFilter("scifi", "Sci-Fi", genreId = 878)
     )
 
     val seriesFilters = listOf(
         TvCatalogFilter("hindi_series", "Hindi Web Series"),
-        TvCatalogFilter("netflix", "Netflix Originals", ottPlatformId = 8),
+        TvCatalogFilter("netflix", "Netflix", ottPlatformId = 8),
         TvCatalogFilter("prime", "Prime Video", ottPlatformId = 119),
         TvCatalogFilter("hotstar", "Disney+ Hotstar", ottPlatformId = 122),
         TvCatalogFilter("jiocinema", "JioCinema", ottPlatformId = 220),
         TvCatalogFilter("sonyliv", "SonyLIV", ottPlatformId = 237),
         TvCatalogFilter("zee5", "ZEE5", ottPlatformId = 232),
+        TvCatalogFilter("mxplayer", "MX Player", ottPlatformId = 515),
         TvCatalogFilter("appletv", "Apple TV+", ottPlatformId = 350),
         TvCatalogFilter("max", "Max / HBO", ottPlatformId = 1899),
         TvCatalogFilter("crime", "Crime & Mystery", genreId = 80),
@@ -271,7 +276,7 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
                     ?: tmdbClient.fetchHollywoodLatestMovies()
                 filter.ottPlatformId != null -> {
                     val platform = CatalogTaxonomy.ottPlatforms.firstOrNull { it.id == filter.ottPlatformId }
-                    if (platform != null) repository.discoverByOtt(platform, SortOption.POPULAR)
+                    if (platform != null) repository.discoverByOtt(platform, SortOption.POPULAR, MediaType.MOVIE)
                         .filter { it.mediaType == MediaType.MOVIE }
                     else emptyList()
                 }
@@ -300,7 +305,7 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
                     ?: tmdbClient.fetchTrendingHindiWebSeries(_uiState.value.preferences.filterDailySoaps)
                 filter.ottPlatformId != null -> {
                     val platform = CatalogTaxonomy.ottPlatforms.firstOrNull { it.id == filter.ottPlatformId }
-                    if (platform != null) repository.discoverByOtt(platform, SortOption.POPULAR)
+                    if (platform != null) repository.discoverByOtt(platform, SortOption.POPULAR, MediaType.SERIES)
                         .filter { it.mediaType == MediaType.SERIES }
                     else emptyList()
                 }

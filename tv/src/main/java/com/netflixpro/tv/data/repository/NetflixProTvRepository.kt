@@ -104,6 +104,7 @@ class NetflixProTvRepository(
             val jioCinemaJob = async { tmdbClient.discoverByOttPlatform(220, "IN", SortOption.POPULAR, prefs.filterDailySoaps) }
             val sonyLivJob = async { tmdbClient.discoverByOttPlatform(237, "IN", SortOption.POPULAR, prefs.filterDailySoaps) }
             val zee5Job = async { tmdbClient.discoverByOttPlatform(232, "IN", SortOption.POPULAR, prefs.filterDailySoaps) }
+            val mxPlayerJob = async { tmdbClient.discoverByOttPlatform(515, "IN", SortOption.POPULAR, prefs.filterDailySoaps) }
             val appleTvJob = async { tmdbClient.discoverByOttPlatform(350, "IN", SortOption.POPULAR, prefs.filterDailySoaps) }
             val maxHboJob = async { tmdbClient.discoverByOttPlatform(1899, "US", SortOption.POPULAR, prefs.filterDailySoaps) }
 
@@ -120,6 +121,7 @@ class NetflixProTvRepository(
             val jioCinemaHits = jioCinemaJob.await()
             val sonyLivHits = sonyLivJob.await()
             val zee5Hits = zee5Job.await()
+            val mxPlayerHits = mxPlayerJob.await()
             val appleTvHits = appleTvJob.await()
             val maxHboHits = maxHboJob.await()
             val gist = gistDeferred.await()
@@ -131,13 +133,14 @@ class NetflixProTvRepository(
                 if (actionAdventure.isNotEmpty()) add(CatalogRow("action_adventure_mix", "Action & Adventure", actionAdventure, style = CatalogRowStyle.CINEMA_WIDE))
                 if (thrillerSuspense.isNotEmpty()) add(CatalogRow("thriller_suspense_mix", "Thriller & Suspense", thrillerSuspense))
                 if (crimeMystery.isNotEmpty()) add(CatalogRow("crime_mystery_mix", "Crime & Mystery Suspense", crimeMystery, style = CatalogRowStyle.CINEMA_WIDE))
-                if (hindiWebSeries.isNotEmpty()) add(CatalogRow("trending_hindi_series", "Trending Hindi Web Series", hindiWebSeries, style = CatalogRowStyle.TOP_10_NUMBERED))
-                if (netflixHits.isNotEmpty()) add(CatalogRow("ott_netflix", "Netflix Blockbusters", netflixHits, showNewBadge = true))
-                if (primeHits.isNotEmpty()) add(CatalogRow("ott_prime", "Amazon Prime Video Hits", primeHits))
-                if (hotstarHits.isNotEmpty()) add(CatalogRow("ott_hotstar", "Disney+ Hotstar Specials", hotstarHits))
-                if (jioCinemaHits.isNotEmpty()) add(CatalogRow("ott_jiocinema", "JioCinema Hits", jioCinemaHits))
-                if (sonyLivHits.isNotEmpty()) add(CatalogRow("ott_sonyliv", "SonyLIV Originals", sonyLivHits))
-                if (zee5Hits.isNotEmpty()) add(CatalogRow("ott_zee5", "ZEE5 Hits", zee5Hits))
+                if (hindiWebSeries.isNotEmpty()) add(CatalogRow("trending_hindi_series", "Trending Hindi Web Series (Top 10)", hindiWebSeries, style = CatalogRowStyle.TOP_10_NUMBERED))
+                if (netflixHits.isNotEmpty()) add(CatalogRow("ott_netflix", "Netflix • Hindi, South & English", netflixHits, showNewBadge = true))
+                if (primeHits.isNotEmpty()) add(CatalogRow("ott_prime", "Amazon Prime Video • Hindi, South & English", primeHits, showNewBadge = true))
+                if (hotstarHits.isNotEmpty()) add(CatalogRow("ott_hotstar", "Disney+ Hotstar • Hindi, South & English", hotstarHits))
+                if (jioCinemaHits.isNotEmpty()) add(CatalogRow("ott_jiocinema", "JioCinema • Hindi, South & English", jioCinemaHits))
+                if (sonyLivHits.isNotEmpty()) add(CatalogRow("ott_sonyliv", "SonyLIV • Hindi, South & English", sonyLivHits, showNewBadge = true))
+                if (zee5Hits.isNotEmpty()) add(CatalogRow("ott_zee5", "ZEE5 • Hindi, South & English", zee5Hits, showNewBadge = true))
+                if (mxPlayerHits.isNotEmpty()) add(CatalogRow("ott_mxplayer", "Amazon MX Player • Hindi, South & English", mxPlayerHits, showNewBadge = true))
                 if (appleTvHits.isNotEmpty()) add(CatalogRow("ott_appletv", "Apple TV+ Originals", appleTvHits))
                 if (maxHboHits.isNotEmpty()) add(CatalogRow("ott_max", "Max / HBO Originals", maxHboHits))
             }
@@ -317,9 +320,19 @@ class NetflixProTvRepository(
         (tmdbResults + localMatches).distinctBy { it.id }
     }
 
-    suspend fun discoverByOtt(platform: OttPlatform, sortOption: SortOption): List<MediaItem> {
+    suspend fun discoverByOtt(
+        platform: OttPlatform,
+        sortOption: SortOption,
+        mediaTypeFilter: MediaType? = null
+    ): List<MediaItem> {
         val prefs = settingsStore.currentPreferences()
-        return tmdbClient.discoverByOttPlatform(platform.id, platform.region, sortOption, prefs.filterDailySoaps)
+        return tmdbClient.discoverByOttPlatform(
+            providerId = platform.id,
+            region = platform.region,
+            sortOption = sortOption,
+            filterSoaps = prefs.filterDailySoaps,
+            mediaTypeFilter = mediaTypeFilter
+        )
     }
 
     suspend fun discoverByGenre(genre: GenreCategory, sortOption: SortOption): List<MediaItem> {

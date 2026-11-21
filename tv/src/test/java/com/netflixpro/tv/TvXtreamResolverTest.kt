@@ -1,12 +1,14 @@
 package com.netflixpro.tv
 
 import com.netflixpro.tv.data.local.SettingsDataStore
+import com.netflixpro.tv.data.model.CatalogTaxonomy
 import com.netflixpro.tv.data.model.EpisodeInfo
 import com.netflixpro.tv.data.model.MediaItem
 import com.netflixpro.tv.data.model.MediaType
 import com.netflixpro.tv.data.model.SourceEngine
 import com.netflixpro.tv.data.remote.GistSourceClient
 import com.netflixpro.tv.data.remote.NetworkClients
+import com.netflixpro.tv.data.remote.SoapFilter
 import com.netflixpro.tv.data.remote.StalkerClient
 import com.netflixpro.tv.data.remote.StreamMatcher
 import com.netflixpro.tv.data.remote.StremioClient
@@ -16,6 +18,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import okhttp3.Request
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -79,6 +82,34 @@ class TvXtreamResolverTest {
         val elapsedMs = System.currentTimeMillis() - t0
         assertEquals(0, nonMatchHits)
         assertTrue("Expected 50,000 non-matches to scan in < 1500ms, took ${elapsedMs}ms", elapsedMs < 1500L)
+    }
+
+    @Test
+    fun `soap filter blocks indian daily soaps but preserves genuine hindi ott web series`() {
+        // Daily soaps MUST be blocked even when TMDB only tags them as Drama (18) or Comedy (35)
+        assertTrue(SoapFilter.isSoapShow("Anupamaa", genreIds = listOf(18), originCountry = listOf("IN"), originalLanguage = "hi"))
+        assertTrue(SoapFilter.isSoapShow("Taarak Mehta Ka Ooltah Chashmah", genreIds = listOf(35), originCountry = listOf("IN"), originalLanguage = "hi"))
+        assertTrue(SoapFilter.isSoapShow("CID", genreIds = listOf(80, 18), originCountry = listOf("IN"), originalLanguage = "hi"))
+        assertTrue(SoapFilter.isSoapShow("Bhabiji Ghar Par Hain!", genreIds = listOf(35), originCountry = listOf("IN"), originalLanguage = "hi"))
+        assertTrue(SoapFilter.isSoapShow("Some Family Serial", genreIds = listOf(18, 10751), originCountry = listOf("IN"), originalLanguage = "hi", strictIndianWebSeriesOnly = true))
+        assertTrue(SoapFilter.isBroadcastSerialDetails(listOf(237), listOf("StarPlus"), 1200, "Scripted"))
+        assertTrue(SoapFilter.isBroadcastSerialDetails(emptyList(), emptyList(), 150, "Scripted"))
+
+        // Real Hindi OTT Web Series MUST be preserved
+        assertFalse(SoapFilter.isSoapShow("Mirzapur", genreIds = listOf(80, 18, 10759), originCountry = listOf("IN"), originalLanguage = "hi", strictIndianWebSeriesOnly = true))
+        assertFalse(SoapFilter.isSoapShow("Panchayat", genreIds = listOf(35, 18), originCountry = listOf("IN"), originalLanguage = "hi", strictIndianWebSeriesOnly = true))
+        assertFalse(SoapFilter.isSoapShow("Scam 1992: The Harshad Mehta Story", genreIds = listOf(80, 18), originCountry = listOf("IN"), originalLanguage = "hi", strictIndianWebSeriesOnly = true))
+        assertFalse(SoapFilter.isSoapShow("Aashram", genreIds = listOf(80, 18), originCountry = listOf("IN"), originalLanguage = "hi", strictIndianWebSeriesOnly = true))
+        assertFalse(SoapFilter.isBroadcastSerialDetails(listOf(1024), listOf("Amazon"), 29, "Scripted"))
+        // Words containing 'cid' substring must NOT false-positive
+        assertFalse(SoapFilter.isSoapShow("Accidental Witness", genreIds = listOf(80, 9648), originCountry = listOf("IN"), originalLanguage = "hi", strictIndianWebSeriesOnly = true))
+
+        // Verify key Indian OTT platforms exist in CatalogTaxonomy (SonyLIV, ZEE5, Prime, MX Player)
+        val ids = CatalogTaxonomy.ottPlatforms.map { it.id }.toSet()
+        assertTrue(119 in ids) // Prime Video
+        assertTrue(237 in ids) // SonyLIV
+        assertTrue(232 in ids) // ZEE5
+        assertTrue(515 in ids) // MX Player
     }
 
     @Test
