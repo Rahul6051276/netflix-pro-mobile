@@ -71,6 +71,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.media3.common.C
 import androidx.media3.common.ColorInfo
 import androidx.media3.common.MediaItem as Media3Item
@@ -85,23 +86,29 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.netflixpro.tv.data.model.PlaybackSession
 import com.netflixpro.tv.data.model.ResolvedStream
 import com.netflixpro.tv.data.model.SourceEngine
 import com.netflixpro.tv.data.remote.NetworkClients
+import com.netflixpro.tv.data.remote.RedirectCachingDataSource
 import com.netflixpro.tv.ui.components.TvActionButton
 import com.netflixpro.tv.ui.components.TvFilterChip
 import com.netflixpro.tv.ui.components.TvIcons
 import com.netflixpro.tv.ui.components.engineBadgeColor
 import com.netflixpro.tv.ui.theme.TvColors
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 private enum class TvDrawerTab(val label: String) {
@@ -185,12 +192,15 @@ fun TvVideoPlayerScreen(
     onPlayNextEpisode: () -> Unit,
     onSaveProgress: (positionMs: Long, durationMs: Long) -> Unit,
     onRetry: () -> Unit = {},
+    onRefreshStream: suspend (stream: ResolvedStream, forceReAuth: Boolean, useFullStbHeaders: Boolean) -> ResolvedStream? = { _, _, _ -> null },
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val playerRootFocusRequester = remember { FocusRequester() }
     val drawerTabFocusRequester = remember { FocusRequester() }
     val latestSession by rememberUpdatedState(session)
+    val latestRefreshStream by rememberUpdatedState(onRefreshStream)
 
     var showDrawer by remember { mutableStateOf(false) }
     var activeDrawerTab by remember { mutableStateOf(TvDrawerTab.SOURCES) }
@@ -210,16 +220,30 @@ fun TvVideoPlayerScreen(
     var resolutionBadge by remember { mutableStateOf("") }
     var colorSpaceBadge by remember { mutableStateOf("") }
 
-    var activeStreamUrl by remember(session.sessionId) {
-        mutableStateOf(session.streams.getOrNull(session.activeStreamIndex)?.url)
+    // Track by stable stream.id so refreshing a Stalker play_token URL stays on the same source seamlessly
+    var activeStreamId by remember(session.sessionId) {
+        mutableStateOf(session.streams.getOrNull(session.activeStreamIndex)?.id)
     }
     var userManuallyPickedStream by remember(session.sessionId) { mutableStateOf(false) }
-    var failedUrls by remember(session.sessionId) { mutableStateOf<Set<String>>(emptySet()) }
+    var failedStreamIds by remember(session.sessionId) { mutableStateOf<Set<String>>(emptySet()) }
+    var streamOverride by remember(session.sessionId) { mutableStateOf<ResolvedStream?>(null) }
+    var reloadNonce by remember(session.sessionId) { mutableIntStateOf(0) }
+    var recoveryAttempt by remember(session.sessionId) { mutableIntStateOf(0) }
+    var isRecovering by remember(session.sessionId) { mutableStateOf(false) }
+    var recoveryJob by remember(session.sessionId) { mutableStateOf<Job?>(null) }
+    var pendingSeekJob by remember(session.sessionId) { mutableStateOf<Job?>(null) }
+    var lastIntendedPosMs by remember(session.sessionId) { mutableLongStateOf(session.startPositionMs) }
+    var pendingResumePosMs by remember(session.sessionId) { mutableStateOf<Long?>(null) }
     var hasRenderedFirstFrame by remember(session.sessionId) { mutableStateOf(false) }
     var announcedXtreamReady by remember(session.sessionId) { mutableStateOf(false) }
 
-    val activeStream: ResolvedStream? = remember(session.streams, activeStreamUrl) {
-        session.streams.firstOrNull { it.url == activeStreamUrl }
+    val activeStream: ResolvedStream? = remember(session.streams, activeStreamId, streamOverride) {
+        val override = streamOverride
+        if (override != null && override.id == activeStreamId) {
+            override
+        } else {
+            session.streams.firstOrNull { it.id == activeStreamId }
+        }
     }
 
     var isPlaying by remember { mutableStateOf(true) }
@@ -233,8 +257,12 @@ fun TvVideoPlayerScreen(
     var subtitleTracks by remember { mutableStateOf<List<TvMediaTrackOption>>(emptyList()) }
     var currentTracksObj by remember { mutableStateOf<Tracks>(Tracks.EMPTY) }
 
+    // Dedicated HTTP/1.1 OkHttp client + RedirectCachingDataSource so Stalker VOD Range seeks
+    // route directly to the resolved 302 edge media URL instead of re-hitting a consumed play_token.
     val playerHttpClient = remember(session.sessionId) { NetworkClients.createPlayerHttpClient() }
-    val okHttpFactory = remember(playerHttpClient) { OkHttpDataSource.Factory(playerHttpClient) }
+    val dataSourceFactory = remember(playerHttpClient) {
+        RedirectCachingDataSource.Factory(OkHttpDataSource.Factory(playerHttpClient))
+    }
 
     // Hardware-first TrackSelector configured for maximum Netflix-like 4K/1080p HDR bitrate & sharpness
     val trackSelector = remember(session.sessionId) {
@@ -254,7 +282,7 @@ fun TvVideoPlayerScreen(
         }
     }
 
-    // Hardware-First Media3 ExoPlayer with native SurfaceView HDR/Wide-Color passthrough & 24MB smooth buffer
+    // Hardware-First Media3 ExoPlayer with CBR-seeking extractors + resilient retry policy + CLOSEST_SYNC seek
     val exoPlayer = remember(session.sessionId) {
         val renderersFactory = DefaultRenderersFactory(context)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
@@ -267,16 +295,43 @@ fun TvVideoPlayerScreen(
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setConstantBitrateSeekingAlwaysEnabled(true)
+
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(4))
+
         ExoPlayer.Builder(context, renderersFactory)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(okHttpFactory))
+            .setMediaSourceFactory(mediaSourceFactory)
             .build()
             .apply {
+                setSeekParameters(SeekParameters.CLOSEST_SYNC)
                 videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
                 videoChangeFrameRateStrategy = C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
                 playWhenReady = true
             }
+    }
+
+    // Coalesced TV remote seek: rapid D-pad Right/Left presses accumulate smoothly and fire ONE clean Range request
+    fun performDebouncedTvSeek(deltaMs: Long) {
+        if (latestSession.isLiveStream) return
+        val base = if (pendingSeekJob?.isActive == true) lastIntendedPosMs else exoPlayer.currentPosition.coerceAtLeast(0L)
+        val maxPos = exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val target = (base + deltaMs).coerceIn(0L, maxPos)
+        lastIntendedPosMs = target
+        currentPosMs = target
+        val sign = if (deltaMs >= 0L) "+" else "-"
+        seekIndicatorText = "${sign}10s • ${formatPlayerTime(target)}"
+        showHud = true
+        hudTrigger++
+        pendingSeekJob?.cancel()
+        pendingSeekJob = coroutineScope.launch {
+            delay(320L)
+            exoPlayer.seekTo(target)
+        }
     }
 
     var loudnessEnhancer by remember { mutableStateOf<LoudnessEnhancer?>(null) }
@@ -325,20 +380,22 @@ fun TvVideoPlayerScreen(
     }
 
     // Auto-select highest-priority non-failed stream (IPTV resolves first in Phase 1; Stremio appends in Phase 2)
-    LaunchedEffect(session.sessionId, session.streams, failedUrls) {
-        val currentUrl = activeStreamUrl
-        val currentObj = session.streams.firstOrNull { it.url == currentUrl }
-        val topWorking = session.streams.firstOrNull { it.url !in failedUrls }
+    LaunchedEffect(session.sessionId, session.streams, failedStreamIds) {
+        val currentId = activeStreamId
+        val currentObj = session.streams.firstOrNull { it.id == currentId }
+        val topWorking = session.streams.firstOrNull { it.id !in failedStreamIds }
 
-        if (currentUrl == null || currentUrl in failedUrls) {
+        if (currentId == null || currentId in failedStreamIds) {
             if (topWorking != null) {
                 playbackError = null
-                activeStreamUrl = topWorking.url
+                recoveryAttempt = 0
+                streamOverride = null
+                activeStreamId = topWorking.id
             }
         } else if (
             !userManuallyPickedStream &&
             topWorking != null &&
-            topWorking.url != currentUrl &&
+            topWorking.id != currentId &&
             (topWorking.engine == SourceEngine.XTREAM || topWorking.engine == SourceEngine.STALKER) &&
             currentObj?.engine == SourceEngine.STREMIO &&
             (
@@ -349,7 +406,9 @@ fun TvVideoPlayerScreen(
                 )
         ) {
             playbackError = null
-            activeStreamUrl = topWorking.url
+            recoveryAttempt = 0
+            streamOverride = null
+            activeStreamId = topWorking.id
             statusBannerText = "Switched to ${topWorking.engine.badge} IPTV (${topWorking.languageLabel}): ${topWorking.sourceName}"
             showHud = true
             hudTrigger++
@@ -358,10 +417,20 @@ fun TvVideoPlayerScreen(
         val iptvCount = session.streams.count { it.engine == SourceEngine.XTREAM || it.engine == SourceEngine.STALKER }
         if (iptvCount > 0 && !announcedXtreamReady) {
             announcedXtreamReady = true
-            if (activeStreamUrl != topWorking?.url && currentObj?.engine != SourceEngine.XTREAM && currentObj?.engine != SourceEngine.STALKER) {
+            if (activeStreamId != topWorking?.id && currentObj?.engine != SourceEngine.XTREAM && currentObj?.engine != SourceEngine.STALKER) {
                 statusBannerText = "$iptvCount IPTV source(s) ready • Press ▼ DOWN to switch"
                 showHud = true
                 hudTrigger++
+            }
+        }
+    }
+
+    // Reset recovery counter after 5s of stable playback so future forward seeks get fresh retries
+    LaunchedEffect(isPlaying, isBuffering, activeStreamId) {
+        if (isPlaying && !isBuffering && recoveryAttempt > 0) {
+            delay(5_000L)
+            if (exoPlayer.isPlaying) {
+                recoveryAttempt = 0
             }
         }
     }
@@ -412,8 +481,12 @@ fun TvVideoPlayerScreen(
     // Poll playback position
     LaunchedEffect(exoPlayer) {
         while (true) {
-            currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-            durationMs = exoPlayer.duration.coerceAtLeast(0L)
+            if (pendingSeekJob?.isActive != true && !isRecovering) {
+                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                currentPosMs = pos
+                if (pos > 0L) lastIntendedPosMs = pos
+                durationMs = exoPlayer.duration.coerceAtLeast(0L)
+            }
             isPlaying = exoPlayer.isPlaying
             delay(500)
         }
@@ -423,11 +496,26 @@ fun TvVideoPlayerScreen(
     DisposableEffect(exoPlayer, session.sessionId) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                isBuffering = playbackState == Player.STATE_BUFFERING
+                isBuffering = playbackState == Player.STATE_BUFFERING || isRecovering
                 if (playbackState == Player.STATE_READY) {
+                    isRecovering = false
                     playbackError = null
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
                     applyAudioBoost(audioBoostGainMb)
+                    val pendingTarget = pendingResumePosMs
+                    if (!latestSession.isLiveStream &&
+                        pendingTarget != null &&
+                        pendingTarget > 5_000L &&
+                        kotlin.math.abs(exoPlayer.currentPosition - pendingTarget) > 8_000L
+                    ) {
+                        pendingResumePosMs = null
+                        val safeTarget = if (durationMs > 0L) {
+                            pendingTarget.coerceAtMost((durationMs - 5_000L).coerceAtLeast(0L))
+                        } else pendingTarget
+                        exoPlayer.seekTo(safeTarget)
+                    } else {
+                        pendingResumePosMs = null
+                    }
                 }
             }
 
@@ -453,18 +541,99 @@ fun TvVideoPlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                val failedUrl = activeStreamUrl
-                val updatedFailed = if (failedUrl != null) failedUrls + failedUrl else failedUrls
-                failedUrls = updatedFailed
-
+                val failedId = activeStreamId
                 val liveStreams = latestSession.streams
-                val nextBackup = liveStreams.firstOrNull { it.url !in updatedFailed }
+                val failedStream = streamOverride?.takeIf { it.id == failedId }
+                    ?: liveStreams.firstOrNull { it.id == failedId }
+
+                // Self-healing Stalker & IPTV seek/token recovery BEFORE blacklisting a working stream!
+                val maxRecoveries = when {
+                    failedStream?.stalkerMeta != null -> 3
+                    failedStream?.engine == SourceEngine.XTREAM || failedStream?.engine == SourceEngine.CLOUD -> 1
+                    else -> 0
+                }
+
+                if (failedStream != null && recoveryAttempt < maxRecoveries) {
+                    val attempt = recoveryAttempt + 1
+                    recoveryAttempt = attempt
+                    isRecovering = true
+                    isBuffering = true
+                    playbackError = null
+                    val resumeTarget = if (latestSession.isLiveStream) {
+                        0L
+                    } else {
+                        maxOf(lastIntendedPosMs, currentPosMs, exoPlayer.currentPosition).coerceAtLeast(0L)
+                    }
+                    pendingResumePosMs = resumeTarget
+
+                    recoveryJob?.cancel()
+                    recoveryJob = coroutineScope.launch {
+                        // Cleanly close existing sockets so single-connection Stalker servers release the slot
+                        runCatching { exoPlayer.stop() }
+                        runCatching {
+                            playerHttpClient.dispatcher.cancelAll()
+                            playerHttpClient.connectionPool.evictAll()
+                        }
+                        dataSourceFactory.clearRedirects()
+                        delay(350L)
+
+                        if (failedStream.stalkerMeta != null) {
+                            statusBannerText = if (resumeTarget > 5_000L) {
+                                "Refreshing Stalker link & resuming at ${formatPlayerTime(resumeTarget)}…"
+                            } else {
+                                "Refreshing Stalker stream (retry $attempt/3)…"
+                            }
+                            val forceReAuth = attempt >= 2
+                            val useFullHeaders = attempt == 2
+                            val refreshed = latestRefreshStream(failedStream, forceReAuth, useFullHeaders)
+                            if (refreshed != null) {
+                                streamOverride = refreshed
+                                reloadNonce++
+                                return@launch
+                            }
+                        } else {
+                            statusBannerText = "Reconnecting IPTV stream…"
+                            reloadNonce++
+                            return@launch
+                        }
+
+                        // Refresh itself failed -> advance to backup source
+                        isRecovering = false
+                        val updatedFailed = if (failedId != null) failedStreamIds + failedId else failedStreamIds
+                        failedStreamIds = updatedFailed
+                        val nextBackup = latestSession.streams.firstOrNull { it.id !in updatedFailed }
+                        if (nextBackup != null) {
+                            recoveryAttempt = 0
+                            streamOverride = null
+                            statusBannerText = "Switching to ${nextBackup.engine.badge}: ${nextBackup.sourceName}"
+                            playbackError = null
+                            activeStreamId = nextBackup.id
+                        } else if (latestSession.isResolvingMore) {
+                            activeStreamId = null
+                            isBuffering = true
+                            playbackError = null
+                            statusBannerText = "Waiting for Xtream / next working server…"
+                        } else {
+                            isBuffering = false
+                            playbackError = "Playback error (${error.errorCodeName}). Press DOWN to choose another source."
+                        }
+                    }
+                    return
+                }
+
+                isRecovering = false
+                val updatedFailed = if (failedId != null) failedStreamIds + failedId else failedStreamIds
+                failedStreamIds = updatedFailed
+
+                val nextBackup = liveStreams.firstOrNull { it.id !in updatedFailed }
                 if (nextBackup != null) {
+                    recoveryAttempt = 0
+                    streamOverride = null
                     statusBannerText = "Switching to ${nextBackup.engine.badge}: ${nextBackup.sourceName}"
                     playbackError = null
-                    activeStreamUrl = nextBackup.url
+                    activeStreamId = nextBackup.id
                 } else if (latestSession.isResolvingMore) {
-                    activeStreamUrl = null
+                    activeStreamId = null
                     isBuffering = true
                     playbackError = null
                     statusBannerText = "Waiting for Xtream / next working server…"
@@ -496,28 +665,51 @@ fun TvVideoPlayerScreen(
         exoPlayer.addListener(listener)
         exoPlayer.addAnalyticsListener(analyticsListener)
         onDispose {
+            recoveryJob?.cancel()
+            pendingSeekJob?.cancel()
             exoPlayer.removeListener(listener)
             exoPlayer.removeAnalyticsListener(analyticsListener)
         }
     }
 
-    // Load active stream ONLY when activeStreamUrl changes
-    LaunchedEffect(activeStreamUrl, session.sessionId) {
-        val targetUrl = activeStreamUrl ?: return@LaunchedEffect
-        val stream = latestSession.streams.firstOrNull { it.url == targetUrl } ?: return@LaunchedEffect
+    // Load active stream when activeStreamId or reloadNonce changes
+    LaunchedEffect(activeStreamId, reloadNonce, session.sessionId) {
+        val targetId = activeStreamId ?: return@LaunchedEffect
+        val baseStream = streamOverride?.takeIf { it.id == targetId }
+            ?: latestSession.streams.firstOrNull { it.id == targetId }
+            ?: return@LaunchedEffect
+
         val resumePos = if (!latestSession.isLiveStream) {
-            if (exoPlayer.currentPosition > 5_000L) exoPlayer.currentPosition else latestSession.startPositionMs
+            pendingResumePosMs
+                ?: if (lastIntendedPosMs > 5_000L) lastIntendedPosMs
+                else if (exoPlayer.currentPosition > 5_000L) exoPlayer.currentPosition
+                else latestSession.startPositionMs
         } else 0L
 
         playbackError = null
         isBuffering = true
         hasRenderedFirstFrame = false
+        dataSourceFactory.clearRedirects()
+
+        // If this is a lazy Stalker backup candidate, mint its fresh create_link URL right now!
+        val stream = if (baseStream.isLazyStalkerUrl && baseStream.stalkerMeta != null) {
+            statusBannerText = "Activating Stalker link: ${baseStream.sourceName}…"
+            val activated = latestRefreshStream(baseStream, false, false)
+            if (activated == null) {
+                failedStreamIds = failedStreamIds + targetId
+                return@LaunchedEffect
+            }
+            streamOverride = activated
+            activated
+        } else {
+            baseStream
+        }
 
         val mergedHeaders = buildMap {
-            put("User-Agent", "Mozilla/5.0 (Linux; Android 14; TV) NetflixProTvPlayer/1.0")
+            put("User-Agent", "Lavf/58.76.100")
             putAll(stream.headers)
         }
-        okHttpFactory.setDefaultRequestProperties(mergedHeaders)
+        dataSourceFactory.setDefaultRequestProperties(mergedHeaders)
 
         val itemBuilder = Media3Item.Builder().setUri(Uri.parse(stream.url))
         val lowerUrl = stream.url.lowercase(Locale.US)
@@ -536,7 +728,7 @@ fun TvVideoPlayerScreen(
             itemBuilder.setSubtitleConfigurations(subConfigs)
         }
 
-        exoPlayer.setMediaItem(itemBuilder.build(), resumePos)
+        exoPlayer.setMediaItem(itemBuilder.build(), if (resumePos > 5_000L) resumePos else 0L)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
     }
@@ -577,26 +769,11 @@ fun TvVideoPlayerScreen(
                 if (keyEvent.type == KeyEventType.KeyDown) {
                     when (keyEvent.key) {
                         Key.DirectionLeft, Key.MediaRewind -> {
-                            if (!session.isLiveStream) {
-                                val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
-                                exoPlayer.seekTo(target)
-                                currentPosMs = target
-                                seekIndicatorText = "-10s"
-                                showHud = true
-                                hudTrigger++
-                            }
+                            performDebouncedTvSeek(-10_000L)
                             true
                         }
                         Key.DirectionRight, Key.MediaFastForward -> {
-                            if (!session.isLiveStream) {
-                                val maxPos = exoPlayer.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
-                                val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxPos)
-                                exoPlayer.seekTo(target)
-                                currentPosMs = target
-                                seekIndicatorText = "+10s"
-                                showHud = true
-                                hudTrigger++
-                            }
+                            performDebouncedTvSeek(10_000L)
                             true
                         }
                         Key.DirectionCenter, Key.Enter, Key.NumPadEnter, Key.MediaPlayPause -> {
@@ -772,7 +949,16 @@ fun TvVideoPlayerScreen(
                                 text = "Retry Scan",
                                 icon = Icons.Rounded.Refresh,
                                 isPrimary = session.streams.isEmpty(),
-                                onClick = onRetry
+                                onClick = {
+                                    recoveryJob?.cancel()
+                                    isRecovering = false
+                                    recoveryAttempt = 0
+                                    streamOverride = null
+                                    failedStreamIds = emptySet()
+                                    playbackError = null
+                                    userManuallyPickedStream = false
+                                    onRetry()
+                                }
                             )
                         }
                         TvActionButton(
@@ -1156,13 +1342,18 @@ fun TvVideoPlayerScreen(
                                     itemsIndexed(session.streams, key = { i, s -> "${s.id}_$i" }) { index, stream ->
                                         TvStreamSourceRow(
                                             stream = stream,
-                                            isActive = stream.url == activeStreamUrl,
-                                            isFailed = stream.url in failedUrls,
+                                            isActive = stream.id == activeStreamId,
+                                            isFailed = stream.id in failedStreamIds,
                                             onClick = {
                                                 userManuallyPickedStream = true
-                                                failedUrls = failedUrls - stream.url
+                                                recoveryJob?.cancel()
+                                                isRecovering = false
+                                                recoveryAttempt = 0
+                                                streamOverride = null
+                                                failedStreamIds = failedStreamIds - stream.id
                                                 playbackError = null
-                                                activeStreamUrl = stream.url
+                                                activeStreamId = stream.id
+                                                reloadNonce++
                                                 onSelectStream(index)
                                                 showDrawer = false
                                             }

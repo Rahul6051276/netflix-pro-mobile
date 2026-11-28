@@ -612,6 +612,27 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    suspend fun refreshStalkerStream(
+        stream: com.netflixpro.tv.data.model.ResolvedStream,
+        forceReAuth: Boolean = false,
+        useFullStbHeaders: Boolean = false
+    ): com.netflixpro.tv.data.model.ResolvedStream? {
+        val refreshed = repository.refreshStalkerStream(
+            stream = stream,
+            forceReAuth = forceReAuth,
+            useFullStbHeaders = useFullStbHeaders
+        ) ?: return null
+
+        _uiState.update { state ->
+            val session = state.playbackSession ?: return@update state
+            val updatedStreams = session.streams.map { existing ->
+                if (existing.id == stream.id) refreshed else existing
+            }
+            state.copy(playbackSession = session.copy(streams = updatedStreams))
+        }
+        return refreshed
+    }
+
     fun switchActiveStream(index: Int) {
         _uiState.update { state ->
             val session = state.playbackSession ?: return@update state

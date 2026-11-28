@@ -89,21 +89,30 @@ class StreamResolver(
 
         val stalkerPortals = buildList {
             savedSources.filter { it.isEnabled && it.engine == SourceEngine.STALKER }.forEach { s ->
-                add(
-                    StalkerPortalConfig(
-                        id = "saved_stalker_${s.id}",
-                        name = s.label.ifBlank { "Stalker Portal" },
-                        portalUrl = s.url.trim().trimEnd('/'),
-                        macAddress = s.macAddress.trim().uppercase(),
-                        deviceId = s.deviceId.trim(),
-                        deviceId2 = s.deviceId2.trim(),
-                        serialNumber = s.serialNumber.trim(),
-                        fromGist = false,
-                        enabled = true
+                val cleanUrl = StalkerClient.normalizePortalUrl(s.url)
+                val cleanMac = StalkerClient.normalizeMacAddress(s.macAddress)
+                if (cleanUrl.isNotBlank() && cleanMac.isNotBlank()) {
+                    add(
+                        StalkerPortalConfig(
+                            id = "saved_stalker_${s.id}",
+                            name = s.label.ifBlank { "Stalker Portal" },
+                            portalUrl = cleanUrl,
+                            macAddress = cleanMac,
+                            deviceId = s.deviceId.trim(),
+                            deviceId2 = s.deviceId2.trim(),
+                            serialNumber = s.serialNumber.trim(),
+                            fromGist = false,
+                            enabled = true
+                        )
                     )
-                )
+                }
             }
-            gistBundle?.stalkerPortals?.filter { it.enabled }?.let { addAll(it) }
+            gistBundle?.stalkerPortals?.filter { it.enabled }?.forEach { g ->
+                val normalized = StalkerClient.normalizePortalConfig(g)
+                if (normalized.portalUrl.isNotBlank() && normalized.macAddress.isNotBlank()) {
+                    add(normalized)
+                }
+            }
         }.distinctBy { "${it.portalUrl.lowercase()}|${it.macAddress}|${it.deviceId}" }.take(8)
 
         val stremioAddons = buildList {
@@ -166,9 +175,9 @@ class StreamResolver(
             } else {
                 val uniqueSorted = sortStreams(rawStreams.distinctBy { it.url }, preferHindi)
                 when (engine) {
-                    // Xtream streams are already validated via player_api.php (get_vod_info / get_series_info);
-                    // avoid opening concurrent video sockets that can trip max_connections = 1 IPTV limits.
-                    SourceEngine.XTREAM -> uniqueSorted
+                    // Xtream & Stalker streams are validated via their portal APIs; NEVER open extra
+                    // Range probe sockets that consume single-use Stalker play_tokens or trip max_connections = 1.
+                    SourceEngine.XTREAM, SourceEngine.STALKER -> uniqueSorted
 
                     // Stremio streams: probe top candidates and DROP dead/HTML/donate/error endpoints
                     SourceEngine.STREMIO -> {
@@ -303,10 +312,10 @@ class StreamResolver(
             })
         }
 
-        // 3. Parallel Stalker Portals (MAC + Device ID) — bounded 10s timeout so Stalker never blocks Xtream
+        // 3. Parallel Stalker Portals (MAC + Device ID) — generous 22s timeout for multi-page VOD & Series discovery
         stalkerPortals.forEach { portal ->
             jobs.add(launch {
-                val found = withTimeoutOrNull(10_000L) {
+                val found = withTimeoutOrNull(22_000L) {
                     stalkerClient.resolveStreams(
                         portal = portal,
                         title = mediaItem.title,

@@ -450,6 +450,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    suspend fun refreshStalkerStream(
+        stream: com.example.data.model.ResolvedStream,
+        forceReAuth: Boolean = false,
+        useFullStbHeaders: Boolean = false
+    ): com.example.data.model.ResolvedStream? {
+        val refreshed = repository.refreshStalkerStream(
+            stream = stream,
+            forceReAuth = forceReAuth,
+            useFullStbHeaders = useFullStbHeaders
+        ) ?: return null
+
+        _playbackSession.update { current ->
+            if (current == null) return@update null
+            val updatedStreams = current.streams.map { existing ->
+                if (existing.id == stream.id) refreshed else existing
+            }
+            current.copy(streams = updatedStreams)
+        }
+        return refreshed
+    }
+
     fun openSettingsFromPlayer() {
         closePlayer()
         openSettings()

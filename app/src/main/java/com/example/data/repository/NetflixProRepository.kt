@@ -607,19 +607,60 @@ class NetflixProRepository(
         settingsStore.setPreferHindiAudio(enabled)
     }
 
-    suspend fun saveIndividualSource(entity: SavedSourceEntity) {
-        if (entity.id == 0L) {
-            appDao.insertSavedSource(entity)
-        } else {
-            appDao.updateSavedSource(entity)
-        }
+    suspend fun refreshStalkerStream(
+        stream: ResolvedStream,
+        forceReAuth: Boolean = false,
+        useFullStbHeaders: Boolean = false
+    ): ResolvedStream? {
+        val meta = stream.stalkerMeta ?: return null
+        val (freshUrl, freshHeaders) = stalkerClient.refreshPlayableStream(
+            meta = meta,
+            forceReAuth = forceReAuth,
+            useFullStbHeaders = useFullStbHeaders
+        ) ?: return null
+        return stream.copy(
+            url = freshUrl,
+            headers = freshHeaders,
+            isVerifiedReachable = true
+        )
     }
 
-    suspend fun setSourceEnabled(id: Long, enabled: Boolean) =
-        appDao.setSourceEnabled(id, enabled)
+    suspend fun saveIndividualSource(entity: SavedSourceEntity) {
+        val normalized = when (entity.engine) {
+            SourceEngine.STALKER -> entity.copy(
+                url = StalkerClient.normalizePortalUrl(entity.url).ifBlank { entity.url.trim() },
+                macAddress = StalkerClient.normalizeMacAddress(entity.macAddress),
+                deviceId = entity.deviceId.trim(),
+                deviceId2 = entity.deviceId2.trim(),
+                serialNumber = entity.serialNumber.trim()
+            )
+            SourceEngine.XTREAM -> entity.copy(
+                url = XtreamClient.normalizeBaseUrl(entity.url).ifBlank { entity.url.trim() },
+                username = entity.username.trim(),
+                password = entity.password.trim()
+            )
+            else -> entity
+        }
+        if (normalized.id == 0L) {
+            appDao.insertSavedSource(normalized)
+        } else {
+            appDao.updateSavedSource(normalized)
+        }
+        xtreamClient.clearMemoryCache()
+        stalkerClient.clearMemoryCache()
+    }
 
-    suspend fun deleteSavedSource(id: Long) =
+    suspend fun setSourceEnabled(id: Long, enabled: Boolean) {
+        appDao.setSourceEnabled(id, enabled)
+        xtreamClient.clearMemoryCache()
+        stalkerClient.clearMemoryCache()
+    }
+
+    suspend fun deleteSavedSource(id: Long) {
         appDao.deleteSavedSource(id)
+        xtreamClient.clearMemoryCache()
+        stalkerClient.clearMemoryCache()
+    }
 
     fun trimTransientMemory() {
         tmdbClient.clearMemoryCache()

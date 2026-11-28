@@ -4,6 +4,7 @@ import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
@@ -66,11 +67,12 @@ object NetworkClients {
         }
         return OkHttpClient.Builder()
             .dns(ipv4FirstDns)
+            .protocols(listOf(Protocol.HTTP_1_1))
             .dispatcher(playerDispatcher)
-            .connectionPool(ConnectionPool(2, 30, TimeUnit.SECONDS))
+            .connectionPool(ConnectionPool(2, 20, TimeUnit.SECONDS))
             .cache(null)
-            .connectTimeout(14, TimeUnit.SECONDS)
-            .readTimeout(28, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .followRedirects(true)
             .followSslRedirects(true)

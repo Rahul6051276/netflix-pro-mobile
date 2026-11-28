@@ -377,27 +377,58 @@ class NetflixProTvRepository(
     suspend fun setGistEnabled(enabled: Boolean) { settingsStore.setGistEnabled(enabled); if (!enabled) cachedGistBundle = null }
     suspend fun setFilterDailySoaps(enabled: Boolean) { settingsStore.setFilterDailySoaps(enabled); tmdbClient.clearMemoryCache(); appDao.clearCatalogCache() }
     suspend fun setPreferHindiAudio(enabled: Boolean) { settingsStore.setPreferHindiAudio(enabled) }
+    suspend fun refreshStalkerStream(
+        stream: ResolvedStream,
+        forceReAuth: Boolean = false,
+        useFullStbHeaders: Boolean = false
+    ): ResolvedStream? {
+        val meta = stream.stalkerMeta ?: return null
+        val (freshUrl, freshHeaders) = stalkerClient.refreshPlayableStream(
+            meta = meta,
+            forceReAuth = forceReAuth,
+            useFullStbHeaders = useFullStbHeaders
+        ) ?: return null
+        return stream.copy(
+            url = freshUrl,
+            headers = freshHeaders,
+            isVerifiedReachable = true
+        )
+    }
+
     suspend fun saveIndividualSource(entity: SavedSourceEntity) {
-        val normalized = if (entity.engine == SourceEngine.XTREAM) {
-            val extracted = if (entity.username.isBlank() || entity.password.isBlank()) {
-                XtreamClient.extractCredentialsFromUrl(entity.url)
-            } else null
-            entity.copy(
-                url = extracted?.first ?: XtreamClient.normalizeBaseUrl(entity.url).ifBlank { entity.url.trim() },
-                username = entity.username.trim().ifBlank { extracted?.second.orEmpty() },
-                password = entity.password.trim().ifBlank { extracted?.third.orEmpty() }
+        val normalized = when (entity.engine) {
+            SourceEngine.XTREAM -> {
+                val extracted = if (entity.username.isBlank() || entity.password.isBlank()) {
+                    XtreamClient.extractCredentialsFromUrl(entity.url)
+                } else null
+                entity.copy(
+                    url = extracted?.first ?: XtreamClient.normalizeBaseUrl(entity.url).ifBlank { entity.url.trim() },
+                    username = entity.username.trim().ifBlank { extracted?.second.orEmpty() },
+                    password = entity.password.trim().ifBlank { extracted?.third.orEmpty() }
+                )
+            }
+            SourceEngine.STALKER -> entity.copy(
+                url = StalkerClient.normalizePortalUrl(entity.url).ifBlank { entity.url.trim() },
+                macAddress = StalkerClient.normalizeMacAddress(entity.macAddress),
+                deviceId = entity.deviceId.trim(),
+                deviceId2 = entity.deviceId2.trim(),
+                serialNumber = entity.serialNumber.trim()
             )
-        } else entity
+            else -> entity
+        }
         if (normalized.id == 0L) appDao.insertSavedSource(normalized) else appDao.updateSavedSource(normalized)
         xtreamClient.clearMemoryCache()
+        stalkerClient.clearMemoryCache()
     }
     suspend fun setSourceEnabled(id: Long, enabled: Boolean) {
         appDao.setSourceEnabled(id, enabled)
         xtreamClient.clearMemoryCache()
+        stalkerClient.clearMemoryCache()
     }
     suspend fun deleteSavedSource(id: Long) {
         appDao.deleteSavedSource(id)
         xtreamClient.clearMemoryCache()
+        stalkerClient.clearMemoryCache()
     }
     fun trimTransientMemory() { tmdbClient.clearMemoryCache(); xtreamClient.clearMemoryCache(); stalkerClient.clearMemoryCache() }
     suspend fun clearCatalogCache() { cachedGistBundle = null; trimTransientMemory(); appDao.clearCatalogCache() }

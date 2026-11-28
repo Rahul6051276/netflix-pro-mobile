@@ -82,6 +82,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem as Media3Item
 import androidx.media3.common.MimeTypes
@@ -94,20 +95,27 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.data.model.PlaybackSession
 import com.example.data.model.ResolvedStream
+import com.example.data.model.SourceEngine
 import com.example.data.remote.NetworkClients
+import com.example.data.remote.RedirectCachingDataSource
 import com.example.ui.theme.NetflixGold
 import com.example.ui.theme.NetflixMatchGreen
 import com.example.ui.theme.NetflixRed
 import com.example.ui.theme.NetflixSurface
 import com.example.ui.theme.NetflixTextPrimary
 import com.example.ui.theme.NetflixTextSecondary
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private enum class AspectMode(val label: String, val resizeMode: Int) {
     FIT("Fit", AspectRatioFrameLayout.RESIZE_MODE_FIT),
@@ -123,20 +131,39 @@ fun MobileVideoPlayerScreen(
     onSaveProgress: (positionMs: Long, durationMs: Long) -> Unit,
     onNextEpisode: () -> Unit,
     onRetry: () -> Unit = {},
-    onOpenSettings: () -> Unit = {}
+    onOpenSettings: () -> Unit = {},
+    onRefreshStream: suspend (stream: ResolvedStream, forceReAuth: Boolean, useFullStbHeaders: Boolean) -> ResolvedStream? = { _, _, _ -> null }
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val coroutineScope = rememberCoroutineScope()
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val maxSystemVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
 
     val latestSession by rememberUpdatedState(session)
-    var activeStreamUrl by remember(session.sessionId) {
-        mutableStateOf(session.streams.getOrNull(session.activeStreamIndex)?.url)
+    val latestRefreshStream by rememberUpdatedState(onRefreshStream)
+
+    // Track by stable stream.id so refreshing a Stalker play_token URL stays on the same source seamlessly
+    var activeStreamId by remember(session.sessionId) {
+        mutableStateOf(session.streams.getOrNull(session.activeStreamIndex)?.id)
     }
-    var failedUrls by remember(session.sessionId) { mutableStateOf<Set<String>>(emptySet()) }
-    val currentStream: ResolvedStream? = remember(session.streams, activeStreamUrl) {
-        session.streams.firstOrNull { it.url == activeStreamUrl }
+    var failedStreamIds by remember(session.sessionId) { mutableStateOf<Set<String>>(emptySet()) }
+    var streamOverride by remember(session.sessionId) { mutableStateOf<ResolvedStream?>(null) }
+    var reloadNonce by remember(session.sessionId) { mutableIntStateOf(0) }
+    var recoveryAttempt by remember(session.sessionId) { mutableIntStateOf(0) }
+    var isRecovering by remember(session.sessionId) { mutableStateOf(false) }
+    var recoveryJob by remember(session.sessionId) { mutableStateOf<Job?>(null) }
+    var pendingSeekJob by remember(session.sessionId) { mutableStateOf<Job?>(null) }
+    var lastIntendedPositionMs by remember(session.sessionId) { mutableLongStateOf(session.startPositionMs) }
+    var pendingResumePositionMs by remember(session.sessionId) { mutableStateOf<Long?>(null) }
+
+    val currentStream: ResolvedStream? = remember(session.streams, activeStreamId, streamOverride) {
+        val override = streamOverride
+        if (override != null && override.id == activeStreamId) {
+            override
+        } else {
+            session.streams.firstOrNull { it.id == activeStreamId }
+        }
     }
 
     var isPlaying by remember { mutableStateOf(true) }
@@ -178,11 +205,14 @@ fun MobileVideoPlayerScreen(
     var hudValue by remember { mutableIntStateOf(0) }
     var loudnessEnhancer by remember { mutableStateOf<LoudnessEnhancer?>(null) }
 
-    // Lightweight per-session OkHttp client so sockets & connections are cancelled immediately on exit
+    // Dedicated HTTP/1.1 OkHttp client + RedirectCachingDataSource so Stalker VOD Range seeks
+    // route straight to the resolved edge server instead of hitting a consumed single-use play_token.
     val okHttpClient = remember { NetworkClients.createPlayerHttpClient() }
-    val okHttpFactory = remember(okHttpClient) { OkHttpDataSource.Factory(okHttpClient) }
+    val dataSourceFactory = remember(okHttpClient) {
+        RedirectCachingDataSource.Factory(OkHttpDataSource.Factory(okHttpClient))
+    }
 
-    // Build ExoPlayer with tight low-RAM buffer ceiling (16 MB max buffer)
+    // Build ExoPlayer with CBR-seeking extractors + tolerant retry policy + keyframe-aligned seek
     val exoPlayer = remember {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
@@ -195,12 +225,47 @@ fun MobileVideoPlayerScreen(
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setConstantBitrateSeekingAlwaysEnabled(true)
+
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(4))
+
         ExoPlayer.Builder(context)
             .setLoadControl(loadControl)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(okHttpFactory))
+            .setMediaSourceFactory(mediaSourceFactory)
             .build().apply {
+                setSeekParameters(SeekParameters.CLOSEST_SYNC)
                 playWhenReady = true
             }
+    }
+
+    // Coalesced relative seek (rapid +10s / -10s taps issue ONE clean Range request on single-connection IPTV servers)
+    fun performDebouncedRelativeSeek(deltaMs: Long) {
+        val base = if (pendingSeekJob?.isActive == true) lastIntendedPositionMs else exoPlayer.currentPosition.coerceAtLeast(0L)
+        val maxPos = exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val target = (base + deltaMs).coerceIn(0L, maxPos)
+        lastIntendedPositionMs = target
+        currentPositionMs = target
+        if (durationMs > 0L) {
+            seekSliderValue = (target.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        }
+        statusToast = if (deltaMs >= 0) "+${deltaMs / 1000}s → ${formatTimeMs(target)}" else "${deltaMs / 1000}s → ${formatTimeMs(target)}"
+        pendingSeekJob?.cancel()
+        pendingSeekJob = coroutineScope.launch {
+            delay(260L)
+            exoPlayer.seekTo(target)
+        }
+    }
+
+    fun performDirectSeek(targetMs: Long) {
+        pendingSeekJob?.cancel()
+        val maxPos = exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val clamped = targetMs.coerceIn(0L, maxPos)
+        lastIntendedPositionMs = clamped
+        currentPositionMs = clamped
+        exoPlayer.seekTo(clamped)
     }
 
     // Enter fullscreen landscape immersive mode & keep screen on; release ALL player resources immediately on exit/back
@@ -243,12 +308,24 @@ fun MobileVideoPlayerScreen(
     }
 
     // Auto-pick the highest-priority non-failed stream as soon as streams arrive progressively
-    LaunchedEffect(session.sessionId, session.streams, failedUrls) {
-        val currentUrl = activeStreamUrl
-        if (currentUrl == null || currentUrl in failedUrls) {
-            val nextCandidate = session.streams.firstOrNull { it.url !in failedUrls }
+    LaunchedEffect(session.sessionId, session.streams, failedStreamIds) {
+        val currentId = activeStreamId
+        if (currentId == null || currentId in failedStreamIds) {
+            val nextCandidate = session.streams.firstOrNull { it.id !in failedStreamIds }
             if (nextCandidate != null) {
-                activeStreamUrl = nextCandidate.url
+                recoveryAttempt = 0
+                streamOverride = null
+                activeStreamId = nextCandidate.id
+            }
+        }
+    }
+
+    // Reset recovery counter after stable continuous playback so future seeks also get full 3 retries
+    LaunchedEffect(isPlaying, isBuffering, activeStreamId) {
+        if (isPlaying && !isBuffering && recoveryAttempt > 0) {
+            delay(5_000L)
+            if (exoPlayer.isPlaying) {
+                recoveryAttempt = 0
             }
         }
     }
@@ -257,9 +334,18 @@ fun MobileVideoPlayerScreen(
     DisposableEffect(exoPlayer, session.sessionId) {
         val playerListener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                isBuffering = playbackState == Player.STATE_BUFFERING
+                isBuffering = playbackState == Player.STATE_BUFFERING || isRecovering
                 if (playbackState == Player.STATE_READY) {
+                    isRecovering = false
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                    val pendingTarget = pendingResumePositionMs
+                    if (pendingTarget != null && pendingTarget > 5_000L && kotlin.math.abs(exoPlayer.currentPosition - pendingTarget) > 8_000L) {
+                        pendingResumePositionMs = null
+                        val safeTarget = if (durationMs > 0L) pendingTarget.coerceAtMost((durationMs - 5_000L).coerceAtLeast(0L)) else pendingTarget
+                        exoPlayer.seekTo(safeTarget)
+                    } else {
+                        pendingResumePositionMs = null
+                    }
                 }
             }
 
@@ -292,18 +378,92 @@ fun MobileVideoPlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                val failedUrl = activeStreamUrl
-                val updatedFailed = if (failedUrl != null) failedUrls + failedUrl else failedUrls
-                failedUrls = updatedFailed
-
+                val failedId = activeStreamId
                 val liveStreams = latestSession.streams
-                val nextBackup = liveStreams.firstOrNull { it.url !in updatedFailed }
+                val failedStream = streamOverride?.takeIf { it.id == failedId }
+                    ?: liveStreams.firstOrNull { it.id == failedId }
+
+                // Self-healing Stalker & IPTV seek/token recovery BEFORE marking a working stream failed!
+                val maxRecoveries = when {
+                    failedStream?.stalkerMeta != null -> 3
+                    failedStream?.engine == SourceEngine.XTREAM || failedStream?.engine == SourceEngine.CLOUD -> 1
+                    else -> 0
+                }
+
+                if (failedStream != null && recoveryAttempt < maxRecoveries) {
+                    val attempt = recoveryAttempt + 1
+                    recoveryAttempt = attempt
+                    isRecovering = true
+                    isBuffering = true
+                    val resumeTarget = maxOf(lastIntendedPositionMs, currentPositionMs, exoPlayer.currentPosition).coerceAtLeast(0L)
+                    pendingResumePositionMs = resumeTarget
+
+                    recoveryJob?.cancel()
+                    recoveryJob = coroutineScope.launch {
+                        // Cleanly close existing sockets so single-connection IPTV servers release the slot
+                        runCatching { exoPlayer.stop() }
+                        runCatching {
+                            okHttpClient.dispatcher.cancelAll()
+                            okHttpClient.connectionPool.evictAll()
+                        }
+                        dataSourceFactory.clearRedirects()
+                        delay(350L)
+
+                        if (failedStream.stalkerMeta != null) {
+                            statusToast = if (resumeTarget > 5_000L) {
+                                "Refreshing Stalker link & resuming at ${formatTimeMs(resumeTarget)}…"
+                            } else {
+                                "Refreshing Stalker stream (retry $attempt/3)…"
+                            }
+                            val forceReAuth = attempt >= 2
+                            val useFullHeaders = attempt == 2
+                            val refreshed = latestRefreshStream(failedStream, forceReAuth, useFullHeaders)
+                            if (refreshed != null) {
+                                streamOverride = refreshed
+                                reloadNonce++
+                                return@launch
+                            }
+                        } else {
+                            statusToast = "Reconnecting stream…"
+                            reloadNonce++
+                            return@launch
+                        }
+
+                        // Refresh itself failed -> fall through to backup source
+                        isRecovering = false
+                        val updatedFailed = if (failedId != null) failedStreamIds + failedId else failedStreamIds
+                        failedStreamIds = updatedFailed
+                        val nextBackup = latestSession.streams.firstOrNull { it.id !in updatedFailed }
+                        if (nextBackup != null) {
+                            recoveryAttempt = 0
+                            streamOverride = null
+                            activeStreamId = nextBackup.id
+                            statusToast = "Switching to backup source: ${nextBackup.sourceName}"
+                        } else if (latestSession.isResolvingMore) {
+                            activeStreamId = null
+                            isBuffering = true
+                            statusToast = "Waiting for next working source…"
+                        } else {
+                            isBuffering = false
+                            statusToast = "Playback error (${error.errorCodeName}). Open Sources to try another stream."
+                        }
+                    }
+                    return
+                }
+
+                isRecovering = false
+                val updatedFailed = if (failedId != null) failedStreamIds + failedId else failedStreamIds
+                failedStreamIds = updatedFailed
+
+                val nextBackup = liveStreams.firstOrNull { it.id !in updatedFailed }
                 if (nextBackup != null) {
-                    val backupPos = liveStreams.indexOfFirst { it.url == nextBackup.url } + 1
+                    val backupPos = liveStreams.indexOfFirst { it.id == nextBackup.id } + 1
+                    recoveryAttempt = 0
+                    streamOverride = null
                     statusToast = "Switching to backup source ($backupPos/${liveStreams.size}): ${nextBackup.sourceName}"
-                    activeStreamUrl = nextBackup.url
+                    activeStreamId = nextBackup.id
                 } else if (latestSession.isResolvingMore) {
-                    activeStreamUrl = null
+                    activeStreamId = null
                     isBuffering = true
                     statusToast = "Waiting for next working source…"
                 } else {
@@ -332,24 +492,48 @@ fun MobileVideoPlayerScreen(
         exoPlayer.addListener(playerListener)
         exoPlayer.addAnalyticsListener(analyticsListener)
         onDispose {
+            recoveryJob?.cancel()
+            pendingSeekJob?.cancel()
             exoPlayer.removeListener(playerListener)
             exoPlayer.removeAnalyticsListener(analyticsListener)
         }
     }
 
-    // Load stream ONLY when activeStreamUrl changes (never disrupted when additional sources arrive!)
-    LaunchedEffect(activeStreamUrl, session.sessionId) {
-        val targetUrl = activeStreamUrl ?: return@LaunchedEffect
-        val stream = latestSession.streams.firstOrNull { it.url == targetUrl } ?: return@LaunchedEffect
-        val resumePos = if (exoPlayer.currentPosition > 5_000L) exoPlayer.currentPosition else latestSession.startPositionMs
-        isBuffering = true
+    // Load stream when activeStreamId or reloadNonce changes (never disrupted when additional sources arrive!)
+    LaunchedEffect(activeStreamId, reloadNonce, session.sessionId) {
+        val targetId = activeStreamId ?: return@LaunchedEffect
+        val baseStream = streamOverride?.takeIf { it.id == targetId }
+            ?: latestSession.streams.firstOrNull { it.id == targetId }
+            ?: return@LaunchedEffect
 
-        // Apply per-stream headers (Stalker MAC/DeviceID cookie/auth, Xtream UA, Stremio proxyHeaders)
+        val resumePos = pendingResumePositionMs
+            ?: if (lastIntendedPositionMs > 5_000L) lastIntendedPositionMs
+            else if (exoPlayer.currentPosition > 5_000L) exoPlayer.currentPosition
+            else latestSession.startPositionMs
+
+        isBuffering = true
+        dataSourceFactory.clearRedirects()
+
+        // If this is a lazy Stalker backup candidate, mint its fresh create_link URL right now!
+        val stream = if (baseStream.isLazyStalkerUrl && baseStream.stalkerMeta != null) {
+            statusToast = "Activating Stalker link: ${baseStream.sourceName}…"
+            val activated = latestRefreshStream(baseStream, false, false)
+            if (activated == null) {
+                failedStreamIds = failedStreamIds + targetId
+                return@LaunchedEffect
+            }
+            streamOverride = activated
+            activated
+        } else {
+            baseStream
+        }
+
+        // Apply per-stream headers (Stalker Lavf/STB headers, Xtream UA, Stremio proxyHeaders)
         val mergedHeaders = buildMap {
-            put("User-Agent", "Mozilla/5.0 (Linux; Android 14) NetflixProPlayer/1.0")
+            put("User-Agent", "Lavf/58.76.100")
             putAll(stream.headers)
         }
-        okHttpFactory.setDefaultRequestProperties(mergedHeaders)
+        dataSourceFactory.setDefaultRequestProperties(mergedHeaders)
 
         val itemBuilder = Media3Item.Builder().setUri(Uri.parse(stream.url))
         val lowerUrl = stream.url.lowercase()
@@ -368,11 +552,8 @@ fun MobileVideoPlayerScreen(
             itemBuilder.setSubtitleConfigurations(subConfigs)
         }
 
-        exoPlayer.setMediaItem(itemBuilder.build())
+        exoPlayer.setMediaItem(itemBuilder.build(), if (resumePos > 5_000L) resumePos else 0L)
         exoPlayer.prepare()
-        if (resumePos > 5_000L) {
-            exoPlayer.seekTo(resumePos)
-        }
         exoPlayer.playWhenReady = true
 
         // Attach LoudnessEnhancer if audio session is already ready
@@ -392,8 +573,10 @@ fun MobileVideoPlayerScreen(
     LaunchedEffect(exoPlayer) {
         var tick = 0
         while (true) {
-            if (!isSeeking) {
-                currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            if (!isSeeking && pendingSeekJob?.isActive != true && !isRecovering) {
+                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                currentPositionMs = pos
+                if (pos > 0L) lastIntendedPositionMs = pos
                 durationMs = exoPlayer.duration.coerceAtLeast(0L)
                 if (durationMs > 0L) {
                     seekSliderValue = (currentPositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
@@ -498,11 +681,9 @@ fun MobileVideoPlayerScreen(
                     onDoubleTap = { offset ->
                         if (!isLocked) {
                             if (offset.x < size.width / 2f) {
-                                exoPlayer.seekTo((exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L))
-                                statusToast = "-10s"
+                                performDebouncedRelativeSeek(-10_000L)
                             } else {
-                                exoPlayer.seekTo(exoPlayer.currentPosition + 10_000L)
-                                statusToast = "+10s"
+                                performDebouncedRelativeSeek(10_000L)
                             }
                         }
                     }
@@ -617,7 +798,9 @@ fun MobileVideoPlayerScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = {
-                                failedUrls = emptySet()
+                                failedStreamIds = emptySet()
+                                recoveryAttempt = 0
+                                streamOverride = null
                                 onRetry()
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = NetflixRed),
@@ -831,7 +1014,7 @@ fun MobileVideoPlayerScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(
-                        onClick = { exoPlayer.seekTo((exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)) },
+                        onClick = { performDebouncedRelativeSeek(-10_000L) },
                         modifier = Modifier
                             .size(56.dp)
                             .clip(CircleShape)
@@ -865,7 +1048,7 @@ fun MobileVideoPlayerScreen(
                     }
 
                     IconButton(
-                        onClick = { exoPlayer.seekTo(exoPlayer.currentPosition + 10_000L) },
+                        onClick = { performDebouncedRelativeSeek(10_000L) },
                         modifier = Modifier
                             .size(56.dp)
                             .clip(CircleShape)
@@ -910,7 +1093,7 @@ fun MobileVideoPlayerScreen(
                                 currentPositionMs = (fraction * durationMs).toLong()
                             },
                             onValueChangeFinished = {
-                                exoPlayer.seekTo((seekSliderValue * durationMs).toLong())
+                                performDirectSeek((seekSliderValue * durationMs).toLong())
                                 isSeeking = false
                             },
                             colors = SliderDefaults.colors(
@@ -993,12 +1176,17 @@ fun MobileVideoPlayerScreen(
         ) {
             AvailableStreamsDrawer(
                 streams = session.streams,
-                activeStreamUrl = activeStreamUrl,
+                activeStreamUrl = currentStream?.url,
                 isResolvingMore = session.isResolvingMore,
                 resolutionStatus = session.resolutionStatus,
                 onSelectStream = { selectedStream ->
-                    failedUrls = failedUrls - selectedStream.url
-                    activeStreamUrl = selectedStream.url
+                    recoveryJob?.cancel()
+                    isRecovering = false
+                    recoveryAttempt = 0
+                    streamOverride = null
+                    failedStreamIds = failedStreamIds - selectedStream.id
+                    activeStreamId = selectedStream.id
+                    reloadNonce++
                     showStreamsDrawer = false
                     statusToast = "Switched to ${selectedStream.sourceName}"
                 },

@@ -5,45 +5,67 @@ import com.example.data.model.MediaItem
 import com.example.data.model.MediaType
 import com.example.data.model.ResolvedStream
 import com.example.data.model.SourceEngine
+import com.example.data.model.StalkerPlaybackMeta
 import com.example.data.model.StalkerPortalConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
- * Full Stalker / Ministra STB Portal client supporting MAC + Device ID + Device ID 2 + Serial:
- * 1) Handshake -> Bearer Token (with MAC + Device ID + Serial)
- * 2) Get Profile -> Session Activation (with STB metrics + Device ID + Serial)
- * 3) Category mapping (`get_categories`) for Hindi / Hindi Dubbed category detection
- * 4) Smart multi-alias VOD & Series search scored via StreamMatcher
- * 5) `create_link` -> Playable Stream URL with full STB Headers
+ * Universal Stalker / Ministra / XUI.ONE / Xtream-UI MAG STB Portal client:
+ * - Supports ANY portal URL format (`/c/`, `/stalker_portal/c/`, `/portal.php`, `/server/load.php`, bare host:port)
+ * - Full MAG handshake + `PHPSESSID` cookie jar + `get_profile` activation (with `random`, `metrics`, `sn`, `device_id`)
+ * - Automatic session re-authentication whenever a portal token expires early
+ * - Multi-page VOD & Series search (`category=*`, `p=1..3`) + Ministra 5.x 2-step `movie_id` file resolution
+ * - Single-token protection: only mints `create_link` for the active stream (backups resolve lazily on demand)
+ * - On-demand `refreshPlayableStream` so forward seeks / expired `play_token`s recover seamlessly without failing
  */
 class StalkerClient(
-    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 8, readSeconds = 12)
+    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 10, readSeconds = 15)
 ) {
     private data class StalkerSession(
         val endpointUrl: String,
+        val originUrl: String,
+        val refererUrl: String,
         val token: String,
+        val random: String,
+        val serverCookies: Map<String, String>,
         val createdAtMs: Long
     )
 
     private data class MatchedPortalItem(
         val json: JSONObject,
+        val itemId: String,
         val name: String,
         val categoryName: String,
         val matchScore: Int,
         val hindiBoost: Boolean,
-        val isSeriesItem: Boolean
+        val isSeriesItem: Boolean,
+        val sourceType: String // "vod" or "series"
     )
 
-    private val sessionCache = LruCache<String, StalkerSession>(6)
-    private val categoryCache = LruCache<String, Pair<Long, Map<String, String>>>(6)
-    private val sessionTtlMs = TimeUnit.MINUTES.toMillis(20)
+    private data class RawHttpResult(
+        val code: Int,
+        val body: String?,
+        val setCookies: Map<String, String>
+    )
+
+    private data class ResolvedCmdTarget(
+        val cmd: String,
+        val mediaType: String,
+        val episodeNum: Int?
+    )
+
+    private val sessionCache = LruCache<String, StalkerSession>(12)
+    private val categoryCache = LruCache<String, Pair<Long, Map<String, String>>>(12)
+    private val sessionTtlMs = TimeUnit.MINUTES.toMillis(10)
     private val categoryTtlMs = TimeUnit.MINUTES.toMillis(20)
 
     fun clearMemoryCache() {
@@ -55,15 +77,19 @@ class StalkerClient(
         portal: StalkerPortalConfig,
         limit: Int = 20
     ): List<MediaItem> = withContext(Dispatchers.IO) {
-        val session = authenticate(portal) ?: return@withContext emptyList()
+        val normPortal = normalizePortalConfig(portal)
+        val session = authenticate(normPortal) ?: return@withContext emptyList()
         val raw = stalkerGet(
             session = session,
-            portal = portal,
+            portal = normPortal,
             params = mapOf(
                 "type" to "vod",
                 "action" to "get_ordered_list",
                 "category" to "*",
+                "genre" to "*",
                 "sortby" to "added",
+                "not_ended" to "0",
+                "fav" to "0",
                 "p" to "1"
             )
         ) ?: return@withContext emptyList()
@@ -80,28 +106,28 @@ class StalkerClient(
                     val screenshot = obj.optString("screenshot_uri")
                         .takeIf { it.isNotBlank() && it != "null" }
                         ?.let { uri ->
-                            if (uri.startsWith("http")) uri
-                            else "${portal.portalUrl.trimEnd('/')}/${uri.trimStart('/')}"
+                            if (uri.startsWith("http", ignoreCase = true)) uri
+                            else "${session.originUrl}/${uri.trimStart('/')}"
                         }
                     val isSeries = obj.optInt("is_series", 0) == 1
                     add(
                         MediaItem(
-                            id = "stalker_${portal.id.hashCode()}_$id",
+                            id = "stalker_${normPortal.id.hashCode()}_$id",
                             title = name,
-                            overview = obj.optString("description").ifBlank { "Available via ${portal.name} (Stalker Portal)." },
+                            overview = obj.optString("description").ifBlank { "Available via ${normPortal.name} (Stalker Portal)." },
                             posterUrl = screenshot,
                             backdropUrl = screenshot,
                             releaseYear = obj.optString("year").take(4),
                             rating = obj.optString("rating_imdb").toDoubleOrNull() ?: 7.6,
                             mediaType = if (isSeries) MediaType.SERIES else MediaType.MOVIE,
                             sourceTag = "STALKER",
-                            directSourceId = portal.id,
+                            directSourceId = normPortal.id,
                             directStreamId = cmd.ifBlank { id },
-                            directPortalUrl = portal.portalUrl,
-                            directMac = portal.macAddress,
-                            directDeviceId = portal.deviceId.takeIf { it.isNotBlank() },
-                            directDeviceId2 = portal.deviceId2.takeIf { it.isNotBlank() },
-                            directSerialNumber = portal.serialNumber.takeIf { it.isNotBlank() }
+                            directPortalUrl = normPortal.portalUrl,
+                            directMac = normPortal.macAddress,
+                            directDeviceId = normPortal.deviceId.takeIf { it.isNotBlank() },
+                            directDeviceId2 = normPortal.deviceId2.takeIf { it.isNotBlank() },
+                            directSerialNumber = normPortal.serialNumber.takeIf { it.isNotBlank() }
                         )
                     )
                 }
@@ -116,19 +142,68 @@ class StalkerClient(
         preferHindi: Boolean = true,
         originalLanguage: String = ""
     ): ResolvedStream? = withContext(Dispatchers.IO) {
-        val session = authenticate(portal) ?: return@withContext null
-        val streamUrl = createLink(session, portal, cmd) ?: return@withContext null
+        val normPortal = normalizePortalConfig(portal)
+        val session = authenticate(normPortal) ?: return@withContext null
+        val streamUrl = createLinkWithFallback(
+            session = session,
+            portal = normPortal,
+            cmd = cmd,
+            episodeNum = null,
+            mediaType = "vod",
+            movieId = ""
+        ) ?: return@withContext null
+
+        val meta = StalkerPlaybackMeta(
+            portal = normPortal,
+            cmd = cmd,
+            mediaType = "vod",
+            episodeNum = null,
+            movieId = "",
+            isSeries = false
+        )
         StreamMatcher.buildScoredStream(
             id = "stalker_direct_${cmd.hashCode()}",
             rawTitle = title,
             url = streamUrl,
             engine = SourceEngine.STALKER,
-            sourceName = portal.name,
+            sourceName = normPortal.name,
             matchScore = 100,
-            headers = buildPlaybackHeaders(portal, session.token),
+            headers = buildMediaPlaybackHeaders(normPortal, session, streamUrl, useFullStbHeaders = false),
             preferHindi = preferHindi,
             originalLanguage = originalLanguage
+        ).copy(stalkerMeta = meta)
+    }
+
+    /**
+     * Mints a brand-new Stalker `create_link` stream URL + headers on demand.
+     * Used for:
+     * 1) Lazy backup Stalker candidates (so resolving search never revokes Candidate #1's single-use play_token)
+     * 2) Self-healing recovery when seeking forward expires/invalidates a single-use play_token or drops a socket
+     */
+    suspend fun refreshPlayableStream(
+        meta: StalkerPlaybackMeta,
+        forceReAuth: Boolean = false,
+        useFullStbHeaders: Boolean = false
+    ): Pair<String, Map<String, String>>? = withContext(Dispatchers.IO) {
+        val normPortal = normalizePortalConfig(meta.portal)
+        val session = authenticate(normPortal, forceRefresh = forceReAuth) ?: return@withContext null
+        val freshUrl = createLinkWithFallback(
+            session = session,
+            portal = normPortal,
+            cmd = meta.cmd,
+            episodeNum = meta.episodeNum,
+            mediaType = meta.mediaType,
+            movieId = meta.movieId
+        ) ?: return@withContext null
+
+        val latestSession = getCachedSession(normPortal) ?: session
+        val headers = buildMediaPlaybackHeaders(
+            portal = normPortal,
+            session = latestSession,
+            streamUrl = freshUrl,
+            useFullStbHeaders = useFullStbHeaders
         )
+        freshUrl to headers
     }
 
     suspend fun resolveStreams(
@@ -143,81 +218,114 @@ class StalkerClient(
         preferHindi: Boolean = true,
         originalLanguage: String = ""
     ): List<ResolvedStream> = withContext(Dispatchers.IO) {
-        val session = authenticate(portal) ?: return@withContext emptyList()
-        val searchQueries = StreamMatcher.buildPortalSearchQueries(title, originalTitle)
+        val normPortal = normalizePortalConfig(portal)
+        val session = authenticate(normPortal) ?: return@withContext emptyList()
+        val searchQueries = buildEnhancedSearchQueries(title, originalTitle)
         if (searchQueries.isEmpty()) return@withContext emptyList()
 
         val searchTypes = if (mediaType == MediaType.SERIES) listOf("series", "vod") else listOf("vod")
-        val vodCategories = fetchCategoryMap(session, portal, "vod")
-        val seriesCategories = if (mediaType == MediaType.SERIES) fetchCategoryMap(session, portal, "series") else emptyMap()
+        val vodCategories = fetchCategoryMap(session, normPortal, "vod")
+        val seriesCategories = if (mediaType == MediaType.SERIES) {
+            fetchCategoryMap(session, normPortal, "series")
+        } else {
+            emptyMap()
+        }
 
         val candidatesById = linkedMapOf<String, MatchedPortalItem>()
 
-        for (query in searchQueries) {
+        for ((qIdx, query) in searchQueries.withIndex()) {
+            // Only run broad fallback queries (index >= 3) if we still have zero matches
+            if (qIdx >= 3 && candidatesById.isNotEmpty()) break
+
             for (searchType in searchTypes) {
-                val raw = stalkerGet(
-                    session = session,
-                    portal = portal,
-                    params = mapOf(
-                        "type" to searchType,
-                        "action" to "get_ordered_list",
-                        "search" to query,
-                        "p" to "1"
-                    )
-                ) ?: continue
-
-                val dataArr = runCatching {
-                    JSONObject(raw).optJSONObject("js")?.optJSONArray("data")
-                }.getOrNull() ?: continue
-
                 val catMap = if (searchType == "series") seriesCategories else vodCategories
-
-                for (i in 0 until dataArr.length()) {
-                    val obj = dataArr.optJSONObject(i) ?: continue
-                    val itemId = obj.optString("id").ifBlank { "${searchType}_$i" }
-                    val itemName = obj.optString("name", "").trim()
-                    if (itemName.isBlank()) continue
-
-                    val itemYear = obj.optString("year", "")
-                    val itemTmdb = obj.optString("tmdb_id").toIntOrNull()
-                        ?: obj.optString("tmdb").toIntOrNull()
-                    val catId = obj.optString("category_id")
-                    val catName = catMap[catId].orEmpty()
-
-                    val matchScore = StreamMatcher.scoreCandidate(
-                        candidateRawName = itemName,
-                        candidateYear = itemYear,
-                        candidateTmdbId = itemTmdb,
-                        targetTitle = title,
-                        targetOriginalTitle = originalTitle,
-                        targetYear = releaseYear,
-                        targetTmdbId = tmdbId
-                    )
-                    if (matchScore < 72) continue
-
-                    val isSeriesItem = obj.optInt("is_series", 0) == 1 || searchType == "series"
-                    val metaProbe = "$itemName $catName".lowercase()
-                    val hindiBoost = metaProbe.contains("hindi") ||
-                        metaProbe.contains("dub") ||
-                        metaProbe.contains("dual") ||
-                        metaProbe.contains("multi") ||
-                        metaProbe.contains("bollywood")
-
-                    val key = "${searchType}_$itemId"
-                    val existing = candidatesById[key]
-                    if (existing == null || matchScore > existing.matchScore) {
-                        candidatesById[key] = MatchedPortalItem(
-                            json = obj,
-                            name = itemName,
-                            categoryName = catName,
-                            matchScore = matchScore,
-                            hindiBoost = hindiBoost,
-                            isSeriesItem = isSeriesItem
+                // Search up to 3 pages (14 items/page) so Hindi/recent releases on page 2-3 are never missed
+                var maxPages = 1
+                var page = 1
+                while (page <= maxPages && page <= 3) {
+                    val raw = stalkerGet(
+                        session = session,
+                        portal = normPortal,
+                        params = mapOf(
+                            "type" to searchType,
+                            "action" to "get_ordered_list",
+                            "category" to "*",
+                            "genre" to "*",
+                            "sortby" to "added",
+                            "not_ended" to "0",
+                            "fav" to "0",
+                            "search" to query,
+                            "p" to page.toString()
                         )
+                    ) ?: break
+
+                    val jsObj = runCatching { JSONObject(raw).optJSONObject("js") }.getOrNull() ?: break
+                    val dataArr = jsObj.optJSONArray("data") ?: break
+                    if (dataArr.length() == 0) break
+
+                    if (page == 1) {
+                        val totalItems = jsObj.optInt("total_items", dataArr.length())
+                        val perPage = jsObj.optInt("max_page_items", 14).coerceAtLeast(1)
+                        maxPages = ((totalItems + perPage - 1) / perPage).coerceIn(1, 3)
                     }
+
+                    for (i in 0 until dataArr.length()) {
+                        val obj = dataArr.optJSONObject(i) ?: continue
+                        val itemId = obj.optString("id").ifBlank { "${searchType}_${page}_$i" }
+                        val itemName = obj.optString("name", "").trim()
+                        if (itemName.isBlank()) continue
+
+                        val itemYear = obj.optString("year", "")
+                        val itemTmdb = obj.optString("tmdb_id").toIntOrNull()
+                            ?: obj.optString("tmdb").toIntOrNull()
+                        val catId = obj.optString("category_id")
+                        val catName = catMap[catId].orEmpty()
+
+                        val matchScore = StreamMatcher.scoreCandidate(
+                            candidateRawName = itemName,
+                            candidateYear = itemYear,
+                            candidateTmdbId = itemTmdb,
+                            targetTitle = title,
+                            targetOriginalTitle = originalTitle,
+                            targetYear = releaseYear,
+                            targetTmdbId = tmdbId
+                        )
+                        if (matchScore < 70) continue
+
+                        val hasSeriesArray = obj.optJSONArray("series")?.let { it.length() > 0 } == true
+                        val isSeriesItem = obj.optInt("is_series", 0) == 1 || searchType == "series" || hasSeriesArray
+                        val metaProbe = "$itemName $catName".lowercase(Locale.US)
+                        val hindiBoost = metaProbe.contains("hindi") ||
+                            metaProbe.contains("dub") ||
+                            metaProbe.contains("dual") ||
+                            metaProbe.contains("multi") ||
+                            metaProbe.contains("bollywood") ||
+                            metaProbe.contains("indian")
+
+                        val key = "${searchType}_$itemId"
+                        val existing = candidatesById[key]
+                        if (existing == null || matchScore > existing.matchScore) {
+                            candidatesById[key] = MatchedPortalItem(
+                                json = obj,
+                                itemId = itemId,
+                                name = itemName,
+                                categoryName = catName,
+                                matchScore = matchScore,
+                                hindiBoost = hindiBoost,
+                                isSeriesItem = isSeriesItem,
+                                sourceType = searchType
+                            )
+                        }
+                    }
+
+                    // Stop paginating early if we already found a strong preferred match
+                    if (candidatesById.values.any { it.matchScore >= 92 && (!preferHindi || it.hindiBoost) }) {
+                        break
+                    }
+                    page++
                 }
             }
-            // Stop issuing extra fallback queries if we already have strong Hindi matches
+
             if (candidatesById.values.any { it.matchScore >= 90 && (!preferHindi || it.hindiBoost) }) {
                 break
             }
@@ -225,58 +333,186 @@ class StalkerClient(
 
         if (candidatesById.isEmpty()) return@withContext emptyList()
 
-        // Sort candidates so Hindi / Hindi Dubbed + highest accuracy matches get resolved first!
+        // Sort candidates so Hindi / Hindi Dubbed + highest accuracy matches are tried first
         val rankedCandidates = candidatesById.values.sortedWith(
             compareByDescending<MatchedPortalItem> { if (preferHindi) it.hindiBoost else false }
                 .thenByDescending { it.matchScore }
         ).take(5)
 
-        val playbackHeaders = buildPlaybackHeaders(portal, session.token)
         val resolvedStreams = mutableListOf<ResolvedStream>()
+        var mintedPrimaryLink = false
 
         for ((idx, candidate) in rankedCandidates.withIndex()) {
             val itemObj = candidate.json
-            val cmdToResolve = if (candidate.isSeriesItem && seasonNumber != null && episodeNumber != null) {
-                findSeriesEpisodeCmd(
-                    session = session,
-                    portal = portal,
-                    movieId = itemObj.optString("id"),
-                    seasonNumber = seasonNumber,
-                    episodeNumber = episodeNumber
-                ) ?: itemObj.optString("cmd")
-            } else {
-                itemObj.optString("cmd")
-            }
-
-            if (cmdToResolve.isBlank()) continue
-            val streamUrl = createLink(
+            val target = resolveCandidateCmdTarget(
                 session = session,
-                portal = portal,
-                cmd = cmdToResolve,
-                episodeNum = if (candidate.isSeriesItem) episodeNumber else null
+                portal = normPortal,
+                candidate = candidate,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber
             ) ?: continue
 
-            resolvedStreams.add(
-                StreamMatcher.buildScoredStream(
-                    id = "stalker_${portal.id}_${itemObj.optString("id")}_$idx",
-                    rawTitle = if (seasonNumber != null && episodeNumber != null) {
-                        "${candidate.name} • S${seasonNumber}E${episodeNumber}"
-                    } else {
-                        candidate.name
-                    },
-                    url = streamUrl,
-                    engine = SourceEngine.STALKER,
-                    sourceName = portal.name,
-                    categoryName = candidate.categoryName,
-                    matchScore = candidate.matchScore,
-                    headers = playbackHeaders,
-                    preferHindi = preferHindi,
-                    originalLanguage = originalLanguage
-                )
+            val meta = StalkerPlaybackMeta(
+                portal = normPortal,
+                cmd = target.cmd,
+                mediaType = target.mediaType,
+                episodeNum = target.episodeNum,
+                movieId = candidate.itemId,
+                isSeries = candidate.isSeriesItem
             )
+
+            val displayRawTitle = if (seasonNumber != null && episodeNumber != null) {
+                "${candidate.name} • S${seasonNumber}E${episodeNumber}"
+            } else {
+                candidate.name
+            }
+
+            if (!mintedPrimaryLink) {
+                // Mint a live play_token ONLY for the first working candidate so we NEVER revoke
+                // its single-use token by firing extra create_link calls for backup items!
+                val streamUrl = createLinkWithFallback(
+                    session = session,
+                    portal = normPortal,
+                    cmd = target.cmd,
+                    episodeNum = target.episodeNum,
+                    mediaType = target.mediaType,
+                    movieId = candidate.itemId
+                ) ?: continue
+
+                mintedPrimaryLink = true
+                val latestSession = getCachedSession(normPortal) ?: session
+                resolvedStreams.add(
+                    StreamMatcher.buildScoredStream(
+                        id = "stalker_${normPortal.id}_${candidate.itemId}_$idx",
+                        rawTitle = displayRawTitle,
+                        url = streamUrl,
+                        engine = SourceEngine.STALKER,
+                        sourceName = normPortal.name,
+                        categoryName = candidate.categoryName,
+                        matchScore = candidate.matchScore,
+                        headers = buildMediaPlaybackHeaders(
+                            portal = normPortal,
+                            session = latestSession,
+                            streamUrl = streamUrl,
+                            useFullStbHeaders = false
+                        ),
+                        preferHindi = preferHindi,
+                        originalLanguage = originalLanguage
+                    ).copy(
+                        isVerifiedReachable = true,
+                        stalkerMeta = meta
+                    )
+                )
+            } else {
+                // Keep remaining candidates ready as lazy on-demand Stalker streams (resolved via
+                // create_link only when the user selects them or playback falls back to them).
+                val lazyUri = "stalker://lazy/${normPortal.id.hashCode()}/${candidate.itemId}/$idx"
+                resolvedStreams.add(
+                    StreamMatcher.buildScoredStream(
+                        id = "stalker_${normPortal.id}_${candidate.itemId}_$idx",
+                        rawTitle = displayRawTitle,
+                        url = lazyUri,
+                        engine = SourceEngine.STALKER,
+                        sourceName = normPortal.name,
+                        categoryName = candidate.categoryName,
+                        matchScore = candidate.matchScore,
+                        headers = emptyMap(),
+                        preferHindi = preferHindi,
+                        originalLanguage = originalLanguage
+                    ).copy(
+                        stalkerMeta = meta
+                    )
+                )
+            }
         }
 
         resolvedStreams
+    }
+
+    private fun resolveCandidateCmdTarget(
+        session: StalkerSession,
+        portal: StalkerPortalConfig,
+        candidate: MatchedPortalItem,
+        seasonNumber: Int?,
+        episodeNumber: Int?
+    ): ResolvedCmdTarget? {
+        val itemObj = candidate.json
+        val rawCmd = itemObj.optString("cmd").trim()
+
+        if (candidate.isSeriesItem && seasonNumber != null && episodeNumber != null) {
+            // Layout 3: item directly carries `"series": [1, 2, 3, ...]` and a playable `cmd`
+            val inlineEpisodes = itemObj.optJSONArray("series")
+            if (inlineEpisodes != null && inlineEpisodes.length() > 0 && rawCmd.isNotBlank()) {
+                return ResolvedCmdTarget(
+                    cmd = rawCmd,
+                    mediaType = if (candidate.sourceType == "series") "series" else "vod",
+                    episodeNum = episodeNumber
+                )
+            }
+
+            findSeriesEpisodeTarget(
+                session = session,
+                portal = portal,
+                movieId = candidate.itemId,
+                preferredType = candidate.sourceType,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber
+            )?.let { return it }
+
+            if (rawCmd.isNotBlank()) {
+                return ResolvedCmdTarget(
+                    cmd = rawCmd,
+                    mediaType = candidate.sourceType,
+                    episodeNum = episodeNumber
+                )
+            }
+            return null
+        }
+
+        // Standard VOD movie: use item `cmd`, or Ministra 5.x 2-step `movie_id` file lookup when blank
+        val effectiveCmd = rawCmd.ifBlank {
+            resolveVodFileCmd(session, portal, candidate.itemId)
+                ?: "/media/file_${candidate.itemId}.mpg"
+        }
+        return ResolvedCmdTarget(
+            cmd = effectiveCmd,
+            mediaType = "vod",
+            episodeNum = null
+        )
+    }
+
+    /**
+     * Ministra 5.x / modern Stalker VOD items often have an empty `cmd` in `get_ordered_list`;
+     * querying `type=vod&action=get_ordered_list&movie_id=<id>&p=1` returns the playable file entry.
+     */
+    private fun resolveVodFileCmd(
+        session: StalkerSession,
+        portal: StalkerPortalConfig,
+        movieId: String
+    ): String? {
+        if (movieId.isBlank()) return null
+        val raw = stalkerGet(
+            session = session,
+            portal = portal,
+            params = mapOf(
+                "type" to "vod",
+                "action" to "get_ordered_list",
+                "movie_id" to movieId,
+                "p" to "1"
+            )
+        ) ?: return null
+
+        return runCatching {
+            val arr = JSONObject(raw).optJSONObject("js")?.optJSONArray("data") ?: return null
+            for (i in 0 until arr.length()) {
+                val fileObj = arr.optJSONObject(i) ?: continue
+                val fileCmd = fileObj.optString("cmd").trim()
+                if (fileCmd.isNotBlank()) return fileCmd
+                val fileId = fileObj.optString("id").trim()
+                if (fileId.isNotBlank()) return "/media/file_$fileId.mpg"
+            }
+            null
+        }.getOrNull()
     }
 
     private fun fetchCategoryMap(
@@ -310,82 +546,162 @@ class StalkerClient(
         return map
     }
 
-    private fun findSeriesEpisodeCmd(
+    private fun findSeriesEpisodeTarget(
         session: StalkerSession,
         portal: StalkerPortalConfig,
         movieId: String,
+        preferredType: String,
         seasonNumber: Int,
         episodeNumber: Int
-    ): String? {
+    ): ResolvedCmdTarget? {
         if (movieId.isBlank()) return null
-        val seasonsRaw = stalkerGet(
-            session = session,
-            portal = portal,
-            params = mapOf(
-                "type" to "series",
-                "action" to "get_ordered_list",
-                "movie_id" to movieId,
-                "p" to "1"
-            )
-        ) ?: return null
+        val typesToTry = if (preferredType == "series") listOf("series", "vod") else listOf("vod", "series")
 
-        val seasonObj = runCatching {
-            val arr = JSONObject(seasonsRaw).optJSONObject("js")?.optJSONArray("data") ?: return null
-            (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
-                .firstOrNull { s ->
-                    s.optInt("season_number", -1) == seasonNumber ||
-                        s.optString("name").contains("Season $seasonNumber", ignoreCase = true) ||
-                        s.optString("id").endsWith(":$seasonNumber")
-                } ?: arr.optJSONObject((seasonNumber - 1).coerceIn(0, (arr.length() - 1).coerceAtLeast(0)))
-        }.getOrNull() ?: return null
+        for (apiType in typesToTry) {
+            val seasonsRaw = stalkerGet(
+                session = session,
+                portal = portal,
+                params = mapOf(
+                    "type" to apiType,
+                    "action" to "get_ordered_list",
+                    "movie_id" to movieId,
+                    "p" to "1"
+                )
+            ) ?: continue
 
-        val seasonId = seasonObj.optString("id")
-        val episodesRaw = stalkerGet(
-            session = session,
-            portal = portal,
-            params = mapOf(
-                "type" to "series",
-                "action" to "get_ordered_list",
-                "movie_id" to movieId,
-                "season_id" to seasonId,
-                "p" to "1"
-            )
-        ) ?: return seasonObj.optString("cmd").takeIf { it.isNotBlank() }
+            val seasonArr = runCatching {
+                JSONObject(seasonsRaw).optJSONObject("js")?.optJSONArray("data")
+            }.getOrNull()
+            if (seasonArr == null || seasonArr.length() == 0) continue
 
-        return runCatching {
-            val arr = JSONObject(episodesRaw).optJSONObject("js")?.optJSONArray("data")
-            if (arr != null && arr.length() > 0) {
-                val epObj = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
-                    .firstOrNull { e ->
-                        e.optInt("episode_number", -1) == episodeNumber ||
-                            e.optString("name").contains("Episode $episodeNumber", ignoreCase = true) ||
-                            e.optString("name").contains("E${episodeNumber.toString().padStart(2, '0')}", ignoreCase = true)
-                    } ?: arr.optJSONObject((episodeNumber - 1).coerceIn(0, arr.length() - 1))
-                epObj?.optString("cmd")?.takeIf { it.isNotBlank() }
-            } else {
-                seasonObj.optString("cmd").takeIf { it.isNotBlank() }
+            val seasonObj = selectSeasonObject(seasonArr, seasonNumber) ?: continue
+            val seasonCmd = seasonObj.optString("cmd").trim()
+            val seasonSeriesArr = seasonObj.optJSONArray("series")
+
+            // Layout 2: Season object directly holds `"series": [1,2,3...]` and `cmd`
+            if (seasonSeriesArr != null && seasonSeriesArr.length() > 0 && seasonCmd.isNotBlank()) {
+                return ResolvedCmdTarget(cmd = seasonCmd, mediaType = apiType, episodeNum = episodeNumber)
             }
-        }.getOrNull()
+
+            val seasonId = seasonObj.optString("id").trim()
+            if (seasonId.isNotBlank()) {
+                val targetPage = ((episodeNumber - 1) / 14 + 1).coerceAtLeast(1)
+                val pagesToCheck = if (targetPage > 1) listOf(targetPage, 1) else listOf(1)
+                for (epPage in pagesToCheck) {
+                    val episodesRaw = stalkerGet(
+                        session = session,
+                        portal = portal,
+                        params = mapOf(
+                            "type" to apiType,
+                            "action" to "get_ordered_list",
+                            "movie_id" to movieId,
+                            "season_id" to seasonId,
+                            "p" to epPage.toString()
+                        )
+                    ) ?: continue
+
+                    val epArr = runCatching {
+                        JSONObject(episodesRaw).optJSONObject("js")?.optJSONArray("data")
+                    }.getOrNull()
+                    if (epArr != null && epArr.length() > 0) {
+                        val epObj = selectEpisodeObject(epArr, episodeNumber)
+                        val epCmd = epObj?.optString("cmd")?.trim().orEmpty()
+                        val epId = epObj?.optString("id")?.trim().orEmpty()
+                        if (epCmd.isNotBlank()) {
+                            return ResolvedCmdTarget(cmd = epCmd, mediaType = apiType, episodeNum = episodeNumber)
+                        }
+                        if (epId.isNotBlank()) {
+                            return ResolvedCmdTarget(
+                                cmd = "/media/file_$epId.mpg",
+                                mediaType = apiType,
+                                episodeNum = episodeNumber
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (seasonCmd.isNotBlank()) {
+                return ResolvedCmdTarget(cmd = seasonCmd, mediaType = apiType, episodeNum = episodeNumber)
+            }
+        }
+        return null
     }
 
-    private fun createLink(
+    private fun selectSeasonObject(arr: JSONArray, seasonNumber: Int): JSONObject? {
+        val objects = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+        if (objects.isEmpty()) return null
+        return objects.firstOrNull { s ->
+            s.optInt("season_number", -1) == seasonNumber ||
+                s.optString("season_number").toIntOrNull() == seasonNumber ||
+                s.optString("name").contains("Season $seasonNumber", ignoreCase = true) ||
+                Regex("\\bS0?$seasonNumber\\b", RegexOption.IGNORE_CASE).containsMatchIn(s.optString("name")) ||
+                s.optString("id").endsWith(":$seasonNumber")
+        } ?: objects.getOrNull((seasonNumber - 1).coerceIn(0, objects.lastIndex))
+    }
+
+    private fun selectEpisodeObject(arr: JSONArray, episodeNumber: Int): JSONObject? {
+        val objects = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+        if (objects.isEmpty()) return null
+        val padded = episodeNumber.toString().padStart(2, '0')
+        return objects.firstOrNull { e ->
+            e.optInt("episode_number", -1) == episodeNumber ||
+                e.optString("episode_number").toIntOrNull() == episodeNumber ||
+                e.optInt("series_number", -1) == episodeNumber ||
+                e.optString("name").contains("Episode $episodeNumber", ignoreCase = true) ||
+                e.optString("name").contains("E$padded", ignoreCase = true)
+        } ?: objects.getOrNull((episodeNumber - 1).coerceIn(0, objects.lastIndex))
+    }
+
+    private fun createLinkWithFallback(
         session: StalkerSession,
         portal: StalkerPortalConfig,
         cmd: String,
-        episodeNum: Int? = null
+        episodeNum: Int?,
+        mediaType: String,
+        movieId: String
     ): String? {
-        val directCandidate = cmd.removePrefix("ffmpeg ").trim()
-        if ((directCandidate.startsWith("http://") || directCandidate.startsWith("https://")) &&
-            !directCandidate.contains("localhost") &&
-            episodeNum == null
-        ) {
-            return directCandidate
+        // 1. Always try `create_link` FIRST so the portal generates a valid, fresh `play_token`.
+        val typesToTry = when (mediaType) {
+            "series" -> listOf("series", "vod")
+            "itv" -> listOf("itv")
+            else -> listOf("vod")
+        }
+        for (tryType in typesToTry) {
+            createLinkRaw(session, portal, cmd, episodeNum, tryType)?.let { return it }
         }
 
+        // 2. If VOD `create_link` failed and we have a `movieId`, try Ministra 2-step file cmd
+        if (mediaType != "itv" && movieId.isNotBlank()) {
+            val fileCmd = resolveVodFileCmd(session, portal, movieId)
+            if (!fileCmd.isNullOrBlank() && fileCmd != cmd) {
+                createLinkRaw(session, portal, fileCmd, episodeNum, "vod")?.let { return it }
+            }
+        }
+
+        // 3. Last-resort fallback: if `cmd` itself already contains a valid direct non-localhost HTTP URL
+        if (episodeNum == null) {
+            extractPlayableUrl(cmd, session.originUrl)?.let { return it }
+        }
+
+        return null
+    }
+
+    private fun createLinkRaw(
+        session: StalkerSession,
+        portal: StalkerPortalConfig,
+        cmd: String,
+        episodeNum: Int?,
+        mediaType: String
+    ): String? {
         val params = mutableMapOf(
-            "type" to "vod",
+            "type" to mediaType,
             "action" to "create_link",
-            "cmd" to cmd
+            "cmd" to cmd,
+            "forced_storage" to "0",
+            "disable_ad" to "0",
+            "download" to "0",
+            "force_ch_link_check" to "0"
         )
         if (episodeNum != null) {
             params["series"] = episodeNum.toString()
@@ -394,81 +710,179 @@ class StalkerClient(
 
         val raw = stalkerGet(session, portal, params) ?: return null
         val resolvedCmd = runCatching {
-            JSONObject(raw).optJSONObject("js")?.optString("cmd").orEmpty()
+            val js = JSONObject(raw).opt("js")
+            when (js) {
+                is JSONObject -> js.optString("cmd").ifBlank { js.optString("url") }
+                is String -> js
+                else -> ""
+            }
         }.getOrDefault("")
 
-        val cleanUrl = resolvedCmd.removePrefix("ffmpeg ").trim()
-        return cleanUrl.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        return extractPlayableUrl(resolvedCmd, session.originUrl)
     }
 
-    private fun authenticate(portal: StalkerPortalConfig): StalkerSession? {
-        val cacheKey = "${portal.portalUrl}|${portal.macAddress}|${portal.deviceId}|${portal.serialNumber}"
+    private fun authenticate(
+        portal: StalkerPortalConfig,
+        forceRefresh: Boolean = false
+    ): StalkerSession? {
+        val cacheKey = sessionCacheKey(portal)
         val now = System.currentTimeMillis()
-        sessionCache.get(cacheKey)?.let { cached ->
-            if (now - cached.createdAtMs < sessionTtlMs) return cached
+        if (!forceRefresh) {
+            sessionCache.get(cacheKey)?.let { cached ->
+                if (now - cached.createdAtMs < sessionTtlMs) return cached
+            }
+        } else {
+            sessionCache.remove(cacheKey)
         }
 
         val candidateEndpoints = buildCandidateEndpoints(portal.portalUrl)
+        val refererUrl = buildRefererUrl(portal.portalUrl)
+
         for (endpoint in candidateEndpoints) {
             val handshakeParams = mutableMapOf(
                 "type" to "stb",
                 "action" to "handshake",
+                "token" to "",
                 "prehash" to "0",
                 "JsHttpRequest" to "1-xml"
             )
             appendDeviceIdentityParams(handshakeParams, portal)
 
-            val handshakeBody = rawRequest(
+            val handshakeResp = rawRequest(
                 endpointUrl = endpoint,
+                refererUrl = refererUrl,
                 portal = portal,
                 token = null,
+                serverCookies = emptyMap(),
                 params = handshakeParams
             ) ?: continue
 
-            val token = runCatching {
-                JSONObject(handshakeBody).optJSONObject("js")?.optString("token").orEmpty()
-            }.getOrDefault("")
+            val body = handshakeResp.body ?: continue
+            val jsObj = runCatching { JSONObject(body).optJSONObject("js") }.getOrNull() ?: continue
+            val token = jsObj.optString("token").trim()
+            if (token.isBlank()) continue
+            val random = jsObj.optString("random").trim()
 
-            if (token.isNotBlank()) {
-                val session = StalkerSession(endpoint, token, now)
-                // Activate session profile passing MAC, Device ID, Device ID 2, Serial, and MAG STB metrics
-                val metricsJson = JSONObject().apply {
-                    put("mac", portal.macAddress)
-                    put("sn", portal.serialNumber.ifBlank { deriveSerialFromMac(portal.macAddress) })
-                    put("model", "MAG254")
-                    put("type", "STB")
-                    if (portal.deviceId.isNotBlank()) put("uid", portal.deviceId)
-                }.toString()
+            val originUrl = extractOriginUrl(endpoint) ?: extractOriginUrl(portal.portalUrl) ?: portal.portalUrl.trimEnd('/')
+            var cookies = handshakeResp.setCookies
 
-                val profileParams = mutableMapOf(
-                    "type" to "stb",
-                    "action" to "get_profile",
-                    "hd" to "1",
-                    "stb_type" to "MAG254",
-                    "ver" to "ImageDescription: 0.2.18-r14-pub-250; ImageDate: Fri Jan 15 15:20:44 EET 2016; PORTAL version: 5.1.0;",
-                    "auth_second_step" to "1",
-                    "metrics" to metricsJson
-                )
-                appendDeviceIdentityParams(profileParams, portal)
+            val sn = portal.serialNumber.ifBlank { deriveSerialFromMac(portal.macAddress) }
+            val metricsJson = JSONObject().apply {
+                put("mac", portal.macAddress)
+                put("sn", sn)
+                put("model", "MAG250")
+                put("type", "STB")
+                put("uid", portal.deviceId)
+                if (random.isNotBlank()) put("random", random)
+            }.toString()
 
-                stalkerGet(session = session, portal = portal, params = profileParams)
-                sessionCache.put(cacheKey, session)
-                return session
+            val profileParams = mutableMapOf(
+                "type" to "stb",
+                "action" to "get_profile",
+                "hd" to "1",
+                "ver" to "ImageDescription: 0.2.18-r14-pub-250; ImageDate: Fri Jan 15 15:20:44 EET 2016; PORTAL version: 5.1.0; API Version: JS API version: 328; STB API version: 134; Player Engine version: 0x566",
+                "num_banks" to "2",
+                "sn" to sn,
+                "stb_type" to "MAG250",
+                "image_version" to "218",
+                "video_out" to "hdmi",
+                "auth_second_step" to "1",
+                "hw_version" to "1.7-BD-00",
+                "not_valid_token" to "0",
+                "client_type" to "STB",
+                "timestamp" to (now / 1000L).toString(),
+                "api_signature" to "263",
+                "metrics" to metricsJson,
+                "JsHttpRequest" to "1-xml"
+            )
+            appendDeviceIdentityParams(profileParams, portal)
+
+            val profileResp = rawRequest(
+                endpointUrl = endpoint,
+                refererUrl = refererUrl,
+                portal = portal,
+                token = token,
+                serverCookies = cookies,
+                params = profileParams
+            )
+            if (profileResp != null && profileResp.setCookies.isNotEmpty()) {
+                cookies = cookies + profileResp.setCookies
             }
+
+            val finalToken = runCatching {
+                profileResp?.body?.let { JSONObject(it).optJSONObject("js")?.optString("token") }
+                    ?.takeIf { it.isNotBlank() }
+            }.getOrNull() ?: token
+
+            val session = StalkerSession(
+                endpointUrl = endpoint,
+                originUrl = originUrl,
+                refererUrl = refererUrl,
+                token = finalToken,
+                random = random,
+                serverCookies = cookies,
+                createdAtMs = now
+            )
+            sessionCache.put(cacheKey, session)
+            return session
         }
         return null
     }
 
+    private fun getCachedSession(portal: StalkerPortalConfig): StalkerSession? =
+        sessionCache.get(sessionCacheKey(portal))
+
+    private fun sessionCacheKey(portal: StalkerPortalConfig): String =
+        "${portal.portalUrl}|${portal.macAddress}|${portal.deviceId}|${portal.serialNumber}"
+
     private fun stalkerGet(
         session: StalkerSession,
         portal: StalkerPortalConfig,
-        params: Map<String, String>
+        params: Map<String, String>,
+        allowReAuthRetry: Boolean = true
     ): String? {
         val merged = params.toMutableMap().apply {
             put("JsHttpRequest", "1-xml")
             appendDeviceIdentityParams(this, portal)
         }
-        return rawRequest(session.endpointUrl, portal, session.token, merged)
+        val activeSession = getCachedSession(portal) ?: session
+        val resp = rawRequest(
+            endpointUrl = activeSession.endpointUrl,
+            refererUrl = activeSession.refererUrl,
+            portal = portal,
+            token = activeSession.token,
+            serverCookies = activeSession.serverCookies,
+            params = merged
+        )
+
+        val body = resp?.body?.trim()
+        val looksUnauthorized = resp == null ||
+            resp.code == 401 ||
+            resp.code == 403 ||
+            body.isNullOrBlank() ||
+            body.contains("Authorization failed", ignoreCase = true) ||
+            (!body.startsWith("{") && !body.startsWith("["))
+
+        if (!looksUnauthorized) {
+            return body
+        }
+
+        if (allowReAuthRetry) {
+            val freshSession = authenticate(portal, forceRefresh = true) ?: return null
+            val retryResp = rawRequest(
+                endpointUrl = freshSession.endpointUrl,
+                refererUrl = freshSession.refererUrl,
+                portal = portal,
+                token = freshSession.token,
+                serverCookies = freshSession.serverCookies,
+                params = merged
+            )
+            val retryBody = retryResp?.body?.trim()
+            if (!retryBody.isNullOrBlank() && (retryBody.startsWith("{") || retryBody.startsWith("["))) {
+                return retryBody
+            }
+        }
+        return null
     }
 
     private fun appendDeviceIdentityParams(
@@ -488,20 +902,34 @@ class StalkerClient(
 
     private fun rawRequest(
         endpointUrl: String,
+        refererUrl: String,
         portal: StalkerPortalConfig,
         token: String?,
+        serverCookies: Map<String, String>,
         params: Map<String, String>
-    ): String? = runCatching {
+    ): RawHttpResult? = runCatching {
         val urlBuilder = endpointUrl.toHttpUrlOrNull()?.newBuilder() ?: return null
         params.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
-        val encodedMac = URLEncoder.encode(portal.macAddress.trim().uppercase(), "UTF-8")
+        val encodedMac = URLEncoder.encode(portal.macAddress, "UTF-8")
+
+        val cookieParts = linkedMapOf(
+            "mac" to encodedMac,
+            "stb_lang" to "en",
+            "timezone" to "GMT"
+        )
+        serverCookies.forEach { (k, v) ->
+            if (!k.equals("mac", ignoreCase = true)) {
+                cookieParts[k] = v
+            }
+        }
+        val cookieHeader = cookieParts.entries.joinToString("; ") { "${it.key}=${it.value}" }
 
         val reqBuilder = Request.Builder()
             .url(urlBuilder.build())
             .header("User-Agent", STB_USER_AGENT)
-            .header("X-User-Agent", "Model: MAG254; Link: Ethernet")
-            .header("Cookie", "mac=$encodedMac; stb_lang=en; timezone=UTC")
-            .header("Referer", "${portal.portalUrl.trimEnd('/')}/")
+            .header("X-User-Agent", "Model: MAG250; Link: WiFi")
+            .header("Cookie", cookieHeader)
+            .header("Referer", refererUrl)
             .header("Accept", "*/*")
 
         if (portal.deviceId.isNotBlank()) {
@@ -512,43 +940,242 @@ class StalkerClient(
         }
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-            if (resp.isSuccessful) resp.body?.string() else null
+            val setCookies = buildMap {
+                resp.headers("Set-Cookie").forEach { rawCookie ->
+                    val pair = rawCookie.substringBefore(";").trim()
+                    val eqIdx = pair.indexOf('=')
+                    if (eqIdx > 0) {
+                        val name = pair.substring(0, eqIdx).trim()
+                        val value = pair.substring(eqIdx + 1).trim()
+                        if (name.isNotBlank() && value.isNotBlank()) {
+                            put(name, value)
+                        }
+                    }
+                }
+            }
+            RawHttpResult(
+                code = resp.code,
+                body = if (resp.isSuccessful) resp.body?.string() else null,
+                setCookies = setCookies
+            )
         }
     }.getOrNull()
 
-    private fun buildCandidateEndpoints(portalUrl: String): List<String> {
-        val trimmed = portalUrl.trim().trimEnd('/')
-        if (trimmed.endsWith(".php")) return listOf(trimmed)
-        return listOf(
-            "$trimmed/portal.php",
-            "$trimmed/server/load.php",
-            "$trimmed/stalker_portal/server/load.php",
-            "$trimmed/c/portal.php"
-        )
-    }
+    /**
+     * Media playback headers:
+     * - Default (`useFullStbHeaders = false`): Uses `Lavf/58.76.100` (exact MAG FFmpeg player UA)
+     *   without portal Bearer/Cookie tokens that break edge/CDN Range seeks on XUI.ONE / Xtream-UI.
+     * - Fallback (`useFullStbHeaders = true`): Full MAG STB headers for portals that enforce MAC cookie
+     *   validation directly on stream URLs.
+     */
+    private fun buildMediaPlaybackHeaders(
+        portal: StalkerPortalConfig,
+        session: StalkerSession,
+        streamUrl: String,
+        useFullStbHeaders: Boolean
+    ): Map<String, String> {
+        if (!useFullStbHeaders) {
+            return buildMap {
+                put("User-Agent", MEDIA_PLAYER_USER_AGENT)
+                put("Accept", "*/*")
+                val sameHost = extractHost(streamUrl).equals(extractHost(session.originUrl), ignoreCase = true)
+                if (sameHost) {
+                    put("Referer", session.refererUrl)
+                }
+            }
+        }
 
-    private fun buildPlaybackHeaders(portal: StalkerPortalConfig, token: String): Map<String, String> {
         val encodedMac = runCatching { URLEncoder.encode(portal.macAddress, "UTF-8") }
             .getOrDefault(portal.macAddress)
         return buildMap {
             put("User-Agent", STB_USER_AGENT)
-            put("X-User-Agent", "Model: MAG254; Link: Ethernet")
-            put("Cookie", "mac=$encodedMac; stb_lang=en; timezone=UTC")
-            put("Authorization", "Bearer $token")
-            put("Referer", "${portal.portalUrl.trimEnd('/')}/")
+            put("X-User-Agent", "Model: MAG250; Link: WiFi")
+            put("Cookie", "mac=$encodedMac; stb_lang=en; timezone=GMT")
+            if (session.token.isNotBlank()) {
+                put("Authorization", "Bearer ${session.token}")
+            }
+            put("Referer", session.refererUrl)
+            put("Accept", "*/*")
             if (portal.deviceId.isNotBlank()) {
                 put("X-Device-Id", portal.deviceId)
             }
         }
     }
 
+    private fun buildEnhancedSearchQueries(title: String, originalTitle: String): List<String> {
+        val base = StreamMatcher.buildPortalSearchQueries(title, originalTitle).toMutableList()
+        val primary = base.firstOrNull().orEmpty()
+
+        // Strip leading articles ("The ", "A ", "An ") because many Stalker SQL indexes omit or reorder them
+        val withoutArticle = primary.replace(Regex("^(?:the|a|an)\\s+", RegexOption.IGNORE_CASE), "").trim()
+        if (withoutArticle.length >= 3 && !base.any { it.equals(withoutArticle, ignoreCase = true) }) {
+            base.add(withoutArticle)
+        }
+
+        // Fallback short core query (first 2 significant words) for strict SQL LIKE portals when full title misses
+        val words = withoutArticle.split(" ").filter { it.length >= 2 }
+        if (words.size >= 3) {
+            val shortCore = words.take(2).joinToString(" ")
+            if (shortCore.length >= 4 && !base.any { it.equals(shortCore, ignoreCase = true) }) {
+                base.add(shortCore)
+            }
+        }
+        return base.distinct().take(5)
+    }
+
     private fun deriveSerialFromMac(mac: String): String {
-        val hex = mac.replace(":", "").uppercase()
+        val hex = mac.replace(":", "").uppercase(Locale.US)
         return if (hex.length >= 6) "0000${hex.takeLast(6)}" else "0000000000"
     }
+
+    private fun extractHost(url: String): String =
+        url.toHttpUrlOrNull()?.host.orEmpty()
 
     companion object {
         private const val STB_USER_AGENT =
             "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
+
+        private const val MEDIA_PLAYER_USER_AGENT = "Lavf/58.76.100"
+
+        private val embeddedHttpUrlRegex = Regex("https?://[^\\s\"'<>]+", RegexOption.IGNORE_CASE)
+
+        fun normalizePortalUrl(raw: String): String {
+            var trimmed = raw.trim()
+            if (trimmed.isBlank()) return ""
+            if (!trimmed.startsWith("http://", ignoreCase = true) &&
+                !trimmed.startsWith("https://", ignoreCase = true)
+            ) {
+                trimmed = "http://$trimmed"
+            }
+            trimmed = trimmed.removeSuffix("/index.html").removeSuffix("/index.php")
+            return trimmed.trimEnd('/')
+        }
+
+        fun normalizeMacAddress(raw: String): String {
+            val cleaned = raw.trim().uppercase(Locale.US).replace("-", ":")
+            if (cleaned.length == 12 && cleaned.all { it in '0'..'9' || it in 'A'..'F' }) {
+                return cleaned.chunked(2).joinToString(":")
+            }
+            return cleaned
+        }
+
+        fun normalizePortalConfig(portal: StalkerPortalConfig): StalkerPortalConfig =
+            portal.copy(
+                portalUrl = normalizePortalUrl(portal.portalUrl),
+                macAddress = normalizeMacAddress(portal.macAddress),
+                deviceId = portal.deviceId.trim(),
+                deviceId2 = portal.deviceId2.trim(),
+                serialNumber = portal.serialNumber.trim()
+            )
+
+        /**
+         * Builds prioritized Stalker JSON API endpoints for ANY portal URL layout worldwide:
+         * - `http://line.tivi-ott.net:80/c/` -> tries `/portal.php`, `/server/load.php`, `/stalker_portal/server/load.php`, `/c/portal.php`...
+         * - `http://host/stalker_portal/c/` -> tries `/stalker_portal/server/load.php`, `/stalker_portal/portal.php`, `/portal.php`...
+         * - `http://host/portal.php` -> tries exact URL first, then sibling endpoints.
+         */
+        fun buildCandidateEndpoints(portalUrl: String): List<String> {
+            val normalized = normalizePortalUrl(portalUrl)
+            if (normalized.isBlank()) return emptyList()
+
+            val origin = extractOriginUrl(normalized) ?: normalized
+            val candidates = linkedSetOf<String>()
+
+            if (normalized.endsWith(".php", ignoreCase = true)) {
+                candidates.add(normalized)
+                val parent = normalized.substringBeforeLast('/')
+                if (parent.startsWith("http", ignoreCase = true)) {
+                    candidates.add("$parent/portal.php")
+                    candidates.add("$parent/load.php")
+                    candidates.add("$parent/server/load.php")
+                }
+                candidates.add("$origin/portal.php")
+                candidates.add("$origin/server/load.php")
+                candidates.add("$origin/stalker_portal/server/load.php")
+                return candidates.toList()
+            }
+
+            val parsed = normalized.toHttpUrlOrNull()
+            val rawSegments = parsed?.pathSegments?.filter { it.isNotBlank() }.orEmpty()
+            val subSegments = if (rawSegments.lastOrNull().equals("c", ignoreCase = true)) {
+                rawSegments.dropLast(1)
+            } else {
+                rawSegments
+            }
+
+            if (subSegments.isNotEmpty()) {
+                val subBase = "$origin/${subSegments.joinToString("/")}"
+                candidates.add("$subBase/server/load.php")
+                candidates.add("$subBase/portal.php")
+                candidates.add("$subBase/c/portal.php")
+                candidates.add("$origin/portal.php")
+                candidates.add("$origin/server/load.php")
+                candidates.add("$origin/stalker_portal/server/load.php")
+            } else {
+                candidates.add("$origin/portal.php")
+                candidates.add("$origin/server/load.php")
+                candidates.add("$origin/stalker_portal/server/load.php")
+                candidates.add("$origin/c/portal.php")
+                candidates.add("$origin/c/server/load.php")
+                candidates.add("$origin/portal/server/load.php")
+            }
+
+            return candidates.toList()
+        }
+
+        fun buildRefererUrl(portalUrl: String): String {
+            val normalized = normalizePortalUrl(portalUrl)
+            if (normalized.isBlank()) return ""
+            return when {
+                normalized.endsWith("/c", ignoreCase = true) -> "$normalized/"
+                normalized.endsWith(".php", ignoreCase = true) -> {
+                    val origin = extractOriginUrl(normalized) ?: normalized.substringBeforeLast('/')
+                    "$origin/c/"
+                }
+                else -> "$normalized/c/"
+            }
+        }
+
+        fun extractOriginUrl(rawUrl: String): String? {
+            val parsed = rawUrl.toHttpUrlOrNull() ?: return null
+            val defaultPort = (parsed.scheme.equals("http", true) && parsed.port == 80) ||
+                (parsed.scheme.equals("https", true) && parsed.port == 443)
+            val portSuffix = if (defaultPort) "" else ":${parsed.port}"
+            return "${parsed.scheme}://${parsed.host}$portSuffix"
+        }
+
+        /**
+         * Extracts a playable HTTP(S) stream URL from any Stalker `cmd` format:
+         * - `ffmpeg http://...`, `ffrt http://...`, `ffrt2 http://...`, `ffrt3 http://...`, `auto http://...`
+         * - Relative paths like `/movie/12345.mp4?play_token=...`
+         * - Rejects placeholder `localhost` / `127.0.0.1` URLs
+         */
+        fun extractPlayableUrl(rawCmd: String, originUrl: String): String? {
+            val trimmed = rawCmd.trim()
+            if (trimmed.isBlank()) return null
+
+            val embedded = embeddedHttpUrlRegex.find(trimmed)?.value?.trim()
+            if (!embedded.isNullOrBlank()) {
+                val lower = embedded.lowercase(Locale.US)
+                if (lower.contains("://localhost") || lower.contains("://127.0.0.1")) {
+                    return null
+                }
+                return embedded
+            }
+
+            // Handle relative URL returned by create_link (e.g. `ffmpeg /movie/123.mp4?token=abc`)
+            val withoutPrefix = trimmed.replace(
+                Regex("^(?:ffmpeg|ffrt\\d*|auto|solution|mpegts)\\s+", RegexOption.IGNORE_CASE),
+                ""
+            ).trim()
+            if (withoutPrefix.startsWith("/") &&
+                !withoutPrefix.startsWith("/media/file_") &&
+                originUrl.startsWith("http", ignoreCase = true)
+            ) {
+                return "${originUrl.trimEnd('/')}$withoutPrefix"
+            }
+
+            return null
+        }
     }
 }

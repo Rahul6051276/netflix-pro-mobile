@@ -268,7 +268,10 @@ private fun NetflixProMobileApp(
                 onSaveProgress = { pos, dur -> viewModel.saveProgress(activeSession, pos, dur) },
                 onNextEpisode = { viewModel.playNextEpisode(activeSession) },
                 onRetry = viewModel::retryCurrentPlayback,
-                onOpenSettings = viewModel::openSettingsFromPlayer
+                onOpenSettings = viewModel::openSettingsFromPlayer,
+                onRefreshStream = { stream, forceReAuth, useFullHeaders ->
+                    viewModel.refreshStalkerStream(stream, forceReAuth, useFullHeaders)
+                }
             )
         }
 

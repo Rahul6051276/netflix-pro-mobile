@@ -50,6 +50,15 @@ data class GistProviderBundle(
         get() = xtreamAccounts.size + stalkerPortals.size + stremioAddons.size
 }
 
+data class StalkerPlaybackMeta(
+    val portal: StalkerPortalConfig,
+    val cmd: String,
+    val mediaType: String = "vod",
+    val episodeNum: Int? = null,
+    val movieId: String = "",
+    val isSeries: Boolean = false
+)
+
 data class ResolvedStream(
     val id: String,
     val title: String,
@@ -64,8 +73,12 @@ data class ResolvedStream(
     val isVerifiedReachable: Boolean = false,
     val priorityScore: Int = 0,
     val headers: Map<String, String> = emptyMap(),
-    val subtitleUrls: List<String> = emptyList()
-)
+    val subtitleUrls: List<String> = emptyList(),
+    val stalkerMeta: StalkerPlaybackMeta? = null
+) {
+    val isLazyStalkerUrl: Boolean
+        get() = url.startsWith("stalker://lazy/")
+}
 
 data class PlaybackSession(
     val sessionId: String = java.util.UUID.randomUUID().toString(),

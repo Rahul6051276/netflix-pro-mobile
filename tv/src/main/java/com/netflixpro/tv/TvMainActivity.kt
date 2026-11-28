@@ -268,6 +268,9 @@ private fun NetflixProTvAppRoot(
                 onPlayNextEpisode = { viewModel.playNextEpisode() },
                 onSaveProgress = { pos, dur -> viewModel.savePlaybackProgress(pos, dur) },
                 onRetry = { viewModel.retryCurrentPlayback() },
+                onRefreshStream = { stream, forceReAuth, useFullHeaders ->
+                    viewModel.refreshStalkerStream(stream, forceReAuth, useFullHeaders)
+                },
                 onClose = { viewModel.closePlayer() }
             )
         }
