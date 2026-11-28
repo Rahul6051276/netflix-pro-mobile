@@ -288,11 +288,7 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 else -> emptyList()
             }
-            val fallback = if (items.isNotEmpty()) items else _uiState.value.homeRows
-                .flatMap { it.items }
-                .filter { it.mediaType == MediaType.MOVIE }
-                .distinctBy { it.id }
-            _uiState.update { it.copy(movieGridItems = fallback, isLoadingMovies = false) }
+            _uiState.update { it.copy(movieGridItems = items.distinctBy { m -> m.id }, isLoadingMovies = false) }
         }
     }
 
@@ -317,11 +313,7 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 else -> emptyList()
             }
-            val fallback = if (items.isNotEmpty()) items else _uiState.value.homeRows
-                .flatMap { it.items }
-                .filter { it.mediaType == MediaType.SERIES }
-                .distinctBy { it.id }
-            _uiState.update { it.copy(seriesGridItems = fallback, isLoadingSeries = false) }
+            _uiState.update { it.copy(seriesGridItems = items.distinctBy { s -> s.id }, isLoadingSeries = false) }
         }
     }
 

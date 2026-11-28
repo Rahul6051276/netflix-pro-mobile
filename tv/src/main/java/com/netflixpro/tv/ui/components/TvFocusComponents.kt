@@ -90,17 +90,11 @@ fun TvAsyncImage(
     modifier: Modifier = Modifier,
     widthPx: Int = 300,
     heightPx: Int = 450,
-    contentScale: ContentScale = ContentScale.Crop,
-    fallbackResId: Int = R.drawable.img_poster_placeholder
+    contentScale: ContentScale = ContentScale.Crop
 ) {
     val context = LocalContext.current
     if (url.isNullOrBlank()) {
-        Image(
-            painter = painterResource(fallbackResId),
-            contentDescription = contentDescription,
-            contentScale = contentScale,
-            modifier = modifier
-        )
+        Box(modifier = modifier.background(TvColors.Surface))
     } else {
         val request = remember(url, widthPx, heightPx) {
             ImageRequest.Builder(context)
@@ -109,8 +103,6 @@ fun TvAsyncImage(
                 .diskCachePolicy(CachePolicy.DISABLED)
                 .memoryCachePolicy(CachePolicy.ENABLED)
                 .crossfade(160)
-                .error(fallbackResId)
-                .placeholder(fallbackResId)
                 .build()
         }
         AsyncImage(
@@ -302,7 +294,6 @@ fun TvWideCard(
             contentDescription = item.title,
             widthPx = 512,
             heightPx = 296,
-            fallbackResId = R.drawable.img_hero_fallback,
             modifier = Modifier.fillMaxSize()
         )
         Box(

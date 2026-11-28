@@ -147,10 +147,10 @@ class NetflixProTvRepository(
 
             if (rows.isNotEmpty()) {
                 val hero = (bollywoodLatest.take(3) + southLatest.take(2) + hollywoodLatest.take(2) + netflixHits.take(2))
-                    .filter { it.backdropUrl != null }
+                    .filter { it.backdropUrl != null && it.posterUrl != null }
                     .distinctBy { it.id }
                     .take(8)
-                    .ifEmpty { rows.first().items.take(6) }
+                    .ifEmpty { rows.first().items.filter { it.posterUrl != null }.take(6) }
 
                 return@coroutineScope HomeFeedData(
                     heroItems = hero,
@@ -162,14 +162,13 @@ class NetflixProTvRepository(
             }
         }
 
+        // No dummy or source-fallback catalog rows when TMDB is unavailable
         val gist = gistDeferred.await()
-        val fallbackRows = loadSourceFallbackCatalog(gist, savedSources)
-        val allFallbackItems = fallbackRows.flatMap { it.items }.distinctBy { it.id }
         HomeFeedData(
-            heroItems = allFallbackItems.take(6),
-            rows = fallbackRows,
+            heroItems = emptyList(),
+            rows = emptyList(),
             tmdbConfigured = tmdbReady,
-            usingSourceFallback = true,
+            usingSourceFallback = false,
             activeSourceCount = savedSources.size + (gist?.totalCount ?: 0)
         )
     }
@@ -252,61 +251,6 @@ class NetflixProTvRepository(
             )
         }
         return list
-    }
-
-    private suspend fun loadSourceFallbackCatalog(
-        gist: GistProviderBundle?,
-        savedSources: List<SavedSourceEntity>
-    ): List<CatalogRow> = coroutineScope {
-        val xtreamList = buildList {
-            savedSources.filter { it.engine == SourceEngine.XTREAM }.forEach {
-                add(XtreamAccountConfig("s_${it.id}", it.label, it.url, it.username, it.password))
-            }
-            gist?.xtreamAccounts?.let { addAll(it) }
-        }.distinctBy { "${it.baseUrl}|${it.username}" }.take(3)
-
-        val stalkerList = buildList {
-            savedSources.filter { it.engine == SourceEngine.STALKER }.forEach {
-                add(StalkerPortalConfig("s_${it.id}", it.label, it.url, it.macAddress, it.deviceId, it.deviceId2, it.serialNumber))
-            }
-            gist?.stalkerPortals?.let { addAll(it) }
-        }.distinctBy { "${it.portalUrl}|${it.macAddress}|${it.deviceId}" }.take(2)
-
-        val stremioList = buildList {
-            savedSources.filter { it.engine == SourceEngine.STREMIO }.forEach {
-                add(StremioAddonConfig("s_${it.id}", it.label, it.url))
-            }
-            gist?.stremioAddons?.let { addAll(it) }
-        }.distinctBy { it.manifestUrl }.take(3)
-
-        val jobs = mutableListOf<kotlinx.coroutines.Deferred<CatalogRow?>>()
-        xtreamList.forEach { acc ->
-            jobs.add(async {
-                val items = withTimeoutOrNull(8500L) { xtreamClient.fetchCatalogItems(acc, 18) }.orEmpty()
-                if (items.isNotEmpty()) CatalogRow("src_xt_${acc.id}", "Xtream • ${acc.name}", items) else null
-            })
-        }
-        stalkerList.forEach { portal ->
-            jobs.add(async {
-                val items = withTimeoutOrNull(8500L) { stalkerClient.fetchCatalogItems(portal, 18) }.orEmpty()
-                if (items.isNotEmpty()) CatalogRow("src_st_${portal.id}", "Stalker • ${portal.name}", items) else null
-            })
-        }
-        stremioList.forEach { addon ->
-            jobs.add(async {
-                val items = withTimeoutOrNull(8500L) { stremioClient.fetchCatalogItems(addon, 18) }.orEmpty()
-                if (items.isNotEmpty()) CatalogRow("src_sm_${addon.id}", "Stremio • ${addon.name}", items) else null
-            })
-        }
-
-        val fetchedRows = jobs.awaitAll().filterNotNull()
-        val movies = fetchedRows.flatMap { it.items }.filter { it.mediaType == MediaType.MOVIE }.distinctBy { it.id }
-        val series = fetchedRows.flatMap { it.items }.filter { it.mediaType == MediaType.SERIES }.distinctBy { it.id }
-        buildList {
-            if (movies.isNotEmpty()) add(CatalogRow("fallback_movies", "Movies From Active Sources", movies))
-            if (series.isNotEmpty()) add(CatalogRow("fallback_series", "Series From Active Sources", series))
-            addAll(fetchedRows)
-        }.distinctBy { it.id }
     }
 
     suspend fun searchCatalog(query: String, currentFeedItems: List<MediaItem>): List<MediaItem> = coroutineScope {

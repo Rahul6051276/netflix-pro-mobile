@@ -101,11 +101,10 @@ private val CardEdgeBorder = Color.White.copy(alpha = 0.08f)
 internal fun rememberCardImageRequest(
     data: Any?,
     widthPx: Int,
-    heightPx: Int,
-    fallbackRes: Int
+    heightPx: Int
 ): ImageRequest {
     val context = LocalContext.current
-    return remember(data, widthPx, heightPx, fallbackRes) {
+    return remember(data, widthPx, heightPx) {
         ImageRequest.Builder(context)
             .data(data)
             .size(widthPx, heightPx)
@@ -113,8 +112,6 @@ internal fun rememberCardImageRequest(
             .bitmapConfig(Bitmap.Config.RGB_565)
             .diskCachePolicy(CachePolicy.DISABLED)
             .crossfade(160)
-            .error(fallbackRes)
-            .placeholder(fallbackRes)
             .build()
     }
 }
@@ -214,54 +211,12 @@ fun HeroBannerSlider(
     onInfoClick: (MediaItem) -> Unit
 ) {
     if (items.isEmpty()) {
-        Box(
+        Spacer(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(380.dp)
-        ) {
-            Image(
-                painter = painterResource(id = R.drawable.img_hero_fallback),
-                contentDescription = "Netflix Pro showcase",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color.Black.copy(alpha = 0.55f),
-                                Color.Transparent,
-                                NetflixBackground.copy(alpha = 0.86f),
-                                NetflixBackground
-                            )
-                        )
-                    )
-            )
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(horizontal = 24.dp, vertical = 24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                NetflixMonogramEyebrow(label = "ORIGINAL SHOWCASE")
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "UNLIMITED STREAMING",
-                    style = MaterialTheme.typography.displayMedium,
-                    color = NetflixTextPrimary,
-                    letterSpacing = 2.sp
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Gist  •  Xtream IPTV  •  Stalker Portal  •  Stremio",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = NetflixTextSecondary,
-                    textAlign = TextAlign.Center
-                )
-            }
-        }
+                .statusBarsPadding()
+                .height(72.dp)
+        )
         return
     }
 
@@ -297,8 +252,7 @@ fun HeroBannerSlider(
                     model = rememberCardImageRequest(
                         data = item.backdropUrl ?: item.posterUrl,
                         widthPx = 780,
-                        heightPx = 540,
-                        fallbackRes = R.drawable.img_hero_fallback
+                        heightPx = 540
                     ),
                     contentDescription = item.title,
                     contentScale = ContentScale.Crop,
@@ -574,8 +528,7 @@ fun CircularPreviewCard(
                     model = rememberCardImageRequest(
                         data = item.posterUrl ?: item.backdropUrl,
                         widthPx = 220,
-                        heightPx = 220,
-                        fallbackRes = R.drawable.img_poster_placeholder
+                        heightPx = 220
                     ),
                     contentDescription = item.title,
                     contentScale = ContentScale.Crop,
@@ -634,8 +587,7 @@ fun ContinueWatchingCard(
                 model = rememberCardImageRequest(
                     data = item.posterUrl ?: item.backdropUrl,
                     widthPx = 280,
-                    heightPx = 380,
-                    fallbackRes = R.drawable.img_poster_placeholder
+                    heightPx = 380
                 ),
                 contentDescription = item.title,
                 contentScale = ContentScale.Crop,
@@ -775,8 +727,7 @@ fun NetflixPosterCard(
                 model = rememberCardImageRequest(
                     data = item.posterUrl ?: item.backdropUrl,
                     widthPx = 260,
-                    heightPx = 390,
-                    fallbackRes = R.drawable.img_poster_placeholder
+                    heightPx = 390
                 ),
                 contentDescription = item.title,
                 contentScale = ContentScale.Crop,
@@ -978,8 +929,7 @@ fun Top10RankedPosterCard(
                 model = rememberCardImageRequest(
                     data = item.posterUrl ?: item.backdropUrl,
                     widthPx = 240,
-                    heightPx = 360,
-                    fallbackRes = R.drawable.img_poster_placeholder
+                    heightPx = 360
                 ),
                 contentDescription = "#$rank ${item.title}",
                 contentScale = ContentScale.Crop,
@@ -1028,8 +978,7 @@ fun CinemaWideCard(
             model = rememberCardImageRequest(
                 data = item.backdropUrl ?: item.posterUrl,
                 widthPx = 440,
-                heightPx = 260,
-                fallbackRes = R.drawable.img_hero_fallback
+                heightPx = 260
             ),
             contentDescription = item.title,
             contentScale = ContentScale.Crop,
@@ -1116,7 +1065,7 @@ fun TmdbMissingFallbackBanner(
             }
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "TMDB_API_KEY is currently empty. Showing catalog from $activeSourceCount active Gist / Xtream / Stalker / Stremio source(s). Configure TMDB_API_KEY in GitHub Secrets / AI Studio Secrets, or manage your Gist & individual sources below.",
+                text = "TMDB_API_KEY is currently not configured ($activeSourceCount streaming source(s) connected). Configure TMDB_API_KEY in Secrets / GitHub CI to load the poster catalog.",
                 style = MaterialTheme.typography.bodySmall,
                 color = NetflixTextSecondary
             )

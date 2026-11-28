@@ -111,8 +111,7 @@ fun DetailSheetScreen(
                         model = rememberCardImageRequest(
                             data = item.backdropUrl ?: item.posterUrl,
                             widthPx = 720,
-                            heightPx = 405,
-                            fallbackRes = R.drawable.img_hero_fallback
+                            heightPx = 405
                         ),
                         contentDescription = item.title,
                         contentScale = ContentScale.Crop,
@@ -443,8 +442,7 @@ private fun EpisodeListRow(
                     model = rememberCardImageRequest(
                         data = episode.stillUrl ?: fallbackBackdrop,
                         widthPx = 260,
-                        heightPx = 150,
-                        fallbackRes = R.drawable.img_hero_fallback
+                        heightPx = 150
                     ),
                     contentDescription = episode.title,
                     contentScale = ContentScale.Crop,

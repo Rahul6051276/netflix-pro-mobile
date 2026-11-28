@@ -90,7 +90,6 @@ fun TvDetailsScreen(
             contentDescription = item.title,
             widthPx = 1280,
             heightPx = 720,
-            fallbackResId = R.drawable.img_hero_fallback,
             modifier = Modifier.fillMaxSize()
         )
 
@@ -365,7 +364,6 @@ private fun TvEpisodeCard(
                     contentDescription = episode.title,
                     widthPx = 540,
                     heightPx = 284,
-                    fallbackResId = R.drawable.img_hero_fallback,
                     modifier = Modifier.fillMaxSize()
                 )
                 Box(

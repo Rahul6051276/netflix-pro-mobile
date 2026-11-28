@@ -532,6 +532,8 @@ class TmdbClient(
                 "with_watch_providers" to providerParam,
                 "watch_region" to "IN",
                 "sort_by" to movieSort,
+                "primary_release_date.lte" to today,
+                "vote_count.gte" to "3",
                 "include_adult" to "false"
             )
         )?.let { parseMediaList(it, MediaType.MOVIE, false) }.orEmpty()
@@ -543,6 +545,8 @@ class TmdbClient(
                 "with_watch_providers" to providerParam,
                 "watch_region" to "IN",
                 "sort_by" to tvSort,
+                "first_air_date.lte" to today,
+                "vote_count.gte" to "3",
                 "without_genres" to "10766,10767,10763,10764,10762"
             )
         )?.let { parseMediaList(it, MediaType.SERIES, filterSoaps, strictWebSeriesOnly = filterSoaps) }.orEmpty()
@@ -650,7 +654,7 @@ class TmdbClient(
                 "include_adult" to "false"
             )
         ) ?: return emptyList()
-        return parseMediaList(raw, forcedType = null, filterSoaps = filterSoaps)
+        return parseMediaList(raw, forcedType = null, filterSoaps = filterSoaps, requireReleased = false)
     }
 
     suspend fun fetchDetails(item: MediaItem): MediaDetails {
@@ -802,12 +806,28 @@ class TmdbClient(
         }.getOrNull()
     }
 
+    private fun isDummyOrPlaceholderTitle(title: String): Boolean {
+        val t = title.trim().lowercase()
+        if (t.isBlank()) return true
+        return t == "untitled" ||
+            t.startsWith("untitled ") ||
+            t == "tba" ||
+            t == "tbd" ||
+            t == "test" ||
+            t.startsWith("test ") ||
+            t.contains("dummy") ||
+            t.contains("placeholder") ||
+            t.contains("sample video")
+    }
+
     private fun parseMediaList(
         rawJson: String,
         forcedType: MediaType?,
         filterSoaps: Boolean,
-        strictWebSeriesOnly: Boolean = false
+        strictWebSeriesOnly: Boolean = false,
+        requireReleased: Boolean = true
     ): List<MediaItem> = runCatching {
+        val today = todayDateIso()
         val results = JSONObject(rawJson).optJSONArray("results") ?: return emptyList()
         buildList {
             for (i in 0 until results.length()) {
@@ -830,7 +850,7 @@ class TmdbClient(
                 } else {
                     obj.optString("title").ifBlank { obj.optString("original_title") }
                 }
-                if (title.isBlank()) continue
+                if (isDummyOrPlaceholderTitle(title)) continue
 
                 val originalTitle = if (type == MediaType.SERIES) {
                     obj.optString("original_name", title)
@@ -844,6 +864,10 @@ class TmdbClient(
                     obj.optString("release_date", "")
                 }
                 val year = dateStr.take(4)
+                if (requireReleased) {
+                    if (year.length != 4 || year.toIntOrNull() == null) continue
+                    if (dateStr.length >= 10 && dateStr.take(10) > today) continue
+                }
 
                 val genreIds = buildList {
                     val arr = obj.optJSONArray("genre_ids") ?: JSONArray()
@@ -872,9 +896,9 @@ class TmdbClient(
                     continue
                 }
 
-                val poster = TmdbConfig.posterUrl(obj.optString("poster_path"))
+                // Strictly require a real TMDB poster so no dummy/placeholder cards ever enter the catalog
+                val poster = TmdbConfig.posterUrl(obj.optString("poster_path")) ?: continue
                 val backdrop = TmdbConfig.backdropUrl(obj.optString("backdrop_path"))
-                if (poster == null && backdrop == null) continue
 
                 add(
                     MediaItem(

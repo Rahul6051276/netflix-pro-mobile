@@ -223,7 +223,6 @@ private fun TvHeroStage(
             contentDescription = item.title,
             widthPx = 1280,
             heightPx = 720,
-            fallbackResId = R.drawable.img_hero_fallback,
             modifier = Modifier.fillMaxSize()
         )
 
