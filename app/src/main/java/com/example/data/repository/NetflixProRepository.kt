@@ -5,6 +5,7 @@ import com.example.data.local.AppPreferences
 import com.example.data.local.ContinueWatchingEntity
 import com.example.data.local.SavedSourceEntity
 import com.example.data.local.SettingsDataStore
+import com.example.data.local.VideoDecoderMode
 import com.example.data.local.WatchlistEntity
 import com.example.data.model.CatalogRow
 import com.example.data.model.ContinueWatchingItem
@@ -605,6 +606,14 @@ class NetflixProRepository(
 
     suspend fun setPreferHindiAudio(enabled: Boolean) {
         settingsStore.setPreferHindiAudio(enabled)
+    }
+
+    suspend fun setVideoDecoderMode(mode: VideoDecoderMode) {
+        settingsStore.setVideoDecoderMode(mode)
+    }
+
+    suspend fun setHwTunnelingEnabled(enabled: Boolean) {
+        settingsStore.setHwTunnelingEnabled(enabled)
     }
 
     suspend fun refreshStalkerStream(

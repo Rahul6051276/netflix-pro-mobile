@@ -218,6 +218,8 @@ private fun NetflixProMobileApp(
                 onDeleteIndividualSource = viewModel::deleteIndividualSource,
                 onSetFilterSoaps = viewModel::setFilterDailySoaps,
                 onSetPreferHindi = viewModel::setPreferHindiAudio,
+                onSetDecoderMode = viewModel::setVideoDecoderMode,
+                onSetHwTunneling = viewModel::setHwTunnelingEnabled,
                 onClearCache = viewModel::clearCacheAndReload
             )
         }
@@ -264,6 +266,10 @@ private fun NetflixProMobileApp(
         playbackSession?.let { activeSession ->
             MobileVideoPlayerScreen(
                 session = activeSession,
+                decoderMode = preferences.videoDecoderMode,
+                hwTunnelingEnabled = preferences.hwTunnelingEnabled,
+                onSetDecoderMode = viewModel::setVideoDecoderMode,
+                onSetHwTunneling = viewModel::setHwTunnelingEnabled,
                 onClose = viewModel::closePlayer,
                 onSaveProgress = { pos, dur -> viewModel.saveProgress(activeSession, pos, dur) },
                 onNextEpisode = { viewModel.playNextEpisode(activeSession) },

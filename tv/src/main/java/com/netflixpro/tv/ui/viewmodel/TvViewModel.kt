@@ -8,6 +8,7 @@ import com.netflixpro.tv.data.local.AppDatabase
 import com.netflixpro.tv.data.local.AppPreferences
 import com.netflixpro.tv.data.local.SavedSourceEntity
 import com.netflixpro.tv.data.local.SettingsDataStore
+import com.netflixpro.tv.data.local.VideoDecoderMode
 import com.netflixpro.tv.data.model.CatalogRow
 import com.netflixpro.tv.data.model.CatalogTaxonomy
 import com.netflixpro.tv.data.model.ContinueWatchingItem
@@ -745,6 +746,18 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             repository.setFilterDailySoaps(enabled)
             loadHomeFeed()
+        }
+    }
+
+    fun setVideoDecoderMode(mode: VideoDecoderMode) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.setVideoDecoderMode(mode)
+        }
+    }
+
+    fun setHwTunnelingEnabled(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.setHwTunnelingEnabled(enabled)
         }
     }
 

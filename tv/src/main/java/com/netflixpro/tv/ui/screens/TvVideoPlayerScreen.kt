@@ -96,11 +96,13 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.netflixpro.tv.data.local.VideoDecoderMode
 import com.netflixpro.tv.data.model.PlaybackSession
 import com.netflixpro.tv.data.model.ResolvedStream
 import com.netflixpro.tv.data.model.SourceEngine
 import com.netflixpro.tv.data.remote.NetworkClients
 import com.netflixpro.tv.data.remote.RedirectCachingDataSource
+import com.netflixpro.tv.player.AdaptiveMediaCodecSelector
 import com.netflixpro.tv.ui.components.TvActionButton
 import com.netflixpro.tv.ui.components.TvFilterChip
 import com.netflixpro.tv.ui.components.TvIcons
@@ -144,50 +146,14 @@ private data class TvMediaTrackOption(
     val isSelected: Boolean
 )
 
-/**
- * Hardware-First MediaCodecSelector: strictly prioritizes native TV hardware decoders
- * (Amlogic, Qualcomm, MediaTek, Realtek, Exynos, Broadcom, Dolby, etc.) ahead of software
- * decoders (`c2.android.*`, `OMX.google.*`) for crisp 4K/1080p HDR10/HLG/BT.2020 picture quality.
- */
-@OptIn(UnstableApi::class)
-private object HardwareFirstMediaCodecSelector : MediaCodecSelector {
-    override fun getDecoderInfos(
-        mimeType: String,
-        requiresSecureDecoder: Boolean,
-        requiresTunnelingDecoder: Boolean
-    ): List<MediaCodecInfo> {
-        val defaultList = MediaCodecSelector.DEFAULT.getDecoderInfos(
-            mimeType,
-            requiresSecureDecoder,
-            requiresTunnelingDecoder
-        )
-        if (!MimeTypes.isVideo(mimeType) || defaultList.size <= 1) return defaultList
-
-        val (hwDecoders, swDecoders) = defaultList.partition { info ->
-            isHardwareVideoCodec(info)
-        }
-        return hwDecoders + swDecoders
-    }
-
-    private fun isHardwareVideoCodec(info: MediaCodecInfo): Boolean {
-        if (info.hardwareAccelerated) return true
-        val lower = info.name.lowercase(Locale.US)
-        if (lower.startsWith("omx.google.") ||
-            lower.startsWith("c2.android.") ||
-            lower.contains(".sw.") ||
-            lower.contains("software") ||
-            lower.contains("ffmpeg")
-        ) {
-            return false
-        }
-        return info.vendor
-    }
-}
-
 @OptIn(UnstableApi::class)
 @Composable
 fun TvVideoPlayerScreen(
     session: PlaybackSession,
+    decoderMode: VideoDecoderMode = VideoDecoderMode.AUTO,
+    hwTunnelingEnabled: Boolean = false,
+    onSetDecoderMode: (VideoDecoderMode) -> Unit = {},
+    onSetHwTunneling: (Boolean) -> Unit = {},
     onSelectStream: (Int) -> Unit,
     onPlayNextEpisode: () -> Unit,
     onSaveProgress: (positionMs: Long, durationMs: Long) -> Unit,
@@ -212,11 +178,20 @@ fun TvVideoPlayerScreen(
 
     // Video size / crop mode (cycled directly via TV Remote UP button or Picture & Size drawer)
     var aspectMode by remember { mutableStateOf(TvAspectMode.FIT) }
-    var hwTunnelingEnabled by remember { mutableStateOf(false) }
 
     // Live Hardware & Picture Quality Diagnostics (Netflix-grade HUD badges)
-    var decoderBadge by remember { mutableStateOf("HW") }
-    var decoderNameText by remember { mutableStateOf("Hardware MediaCodec") }
+    var decoderBadge by remember(decoderMode) {
+        mutableStateOf(if (decoderMode == VideoDecoderMode.SW) "SW" else "HW")
+    }
+    var decoderNameText by remember(decoderMode) {
+        mutableStateOf(
+            when (decoderMode) {
+                VideoDecoderMode.AUTO -> "Auto MediaCodec (HW + SW)"
+                VideoDecoderMode.HW -> "Hardware MediaCodec"
+                VideoDecoderMode.SW -> "Software MediaCodec"
+            }
+        )
+    }
     var resolutionBadge by remember { mutableStateOf("") }
     var colorSpaceBadge by remember { mutableStateOf("") }
 
@@ -264,8 +239,8 @@ fun TvVideoPlayerScreen(
         RedirectCachingDataSource.Factory(OkHttpDataSource.Factory(playerHttpClient))
     }
 
-    // Hardware-first TrackSelector configured for maximum Netflix-like 4K/1080p HDR bitrate & sharpness
-    val trackSelector = remember(session.sessionId) {
+    // TrackSelector configured for crisp 4K/1080p HDR bitrate + permanent HW tunneling preference
+    val trackSelector = remember(session.sessionId, decoderMode) {
         DefaultTrackSelector(context).apply {
             parameters = buildUponParameters()
                 .setForceHighestSupportedBitrate(true)
@@ -277,16 +252,24 @@ fun TvVideoPlayerScreen(
                 )
                 .setExceedVideoConstraintsIfNecessary(true)
                 .setExceedRendererCapabilitiesIfNecessary(false)
-                .setTunnelingEnabled(false)
+                .setTunnelingEnabled(hwTunnelingEnabled && decoderMode != VideoDecoderMode.SW)
                 .build()
         }
     }
 
-    // Hardware-First Media3 ExoPlayer with CBR-seeking extractors + resilient retry policy + CLOSEST_SYNC seek
-    val exoPlayer = remember(session.sessionId) {
+    // Apply persisted HW Tunneling preference whenever toggled or when decoderMode changes
+    LaunchedEffect(trackSelector, hwTunnelingEnabled, decoderMode) {
+        val effectiveTunnel = hwTunnelingEnabled && decoderMode != VideoDecoderMode.SW
+        trackSelector.parameters = trackSelector.buildUponParameters()
+            .setTunnelingEnabled(effectiveTunnel)
+            .build()
+    }
+
+    // Media3 ExoPlayer rebuilt cleanly when permanent Decoder Mode (AUTO / HW / SW) changes
+    val exoPlayer = remember(session.sessionId, decoderMode) {
         val renderersFactory = DefaultRenderersFactory(context)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
-            .setMediaCodecSelector(HardwareFirstMediaCodecSelector)
+            .setMediaCodecSelector(AdaptiveMediaCodecSelector(decoderMode))
             .setEnableDecoderFallback(true)
 
         val loadControl = DefaultLoadControl.Builder()
@@ -314,6 +297,8 @@ fun TvVideoPlayerScreen(
                 playWhenReady = true
             }
     }
+
+    var lastLoadedStreamKey by remember(session.sessionId) { mutableStateOf<String?>(null) }
 
     // Coalesced TV remote seek: rapid D-pad Right/Left presses accumulate smoothly and fire ONE clean Range request
     fun performDebouncedTvSeek(deltaMs: Long) {
@@ -350,12 +335,42 @@ fun TvVideoPlayerScreen(
         }
     }
 
+    fun selectDecoderMode(newMode: VideoDecoderMode) {
+        if (newMode == decoderMode) return
+        if (!latestSession.isLiveStream) {
+            val savedPos = exoPlayer.currentPosition.coerceAtLeast(currentPosMs)
+            if (savedPos > 0L) {
+                pendingResumePosMs = savedPos
+                lastIntendedPosMs = savedPos
+            }
+        }
+        onSetDecoderMode(newMode)
+        statusBannerText = "Decoder: ${newMode.title} (Saved Permanently)"
+        showHud = true
+        hudTrigger++
+    }
+
     fun applyHwTunneling(enabled: Boolean) {
-        hwTunnelingEnabled = enabled
-        trackSelector.parameters = trackSelector.buildUponParameters()
-            .setTunnelingEnabled(enabled)
-            .build()
-        statusBannerText = if (enabled) "HW Video Tunneling Enabled" else "Standard HW MediaCodec Active"
+        onSetHwTunneling(enabled)
+        if (enabled && decoderMode == VideoDecoderMode.SW) {
+            if (!latestSession.isLiveStream) {
+                val savedPos = exoPlayer.currentPosition.coerceAtLeast(currentPosMs)
+                if (savedPos > 0L) {
+                    pendingResumePosMs = savedPos
+                    lastIntendedPosMs = savedPos
+                }
+            }
+            onSetDecoderMode(VideoDecoderMode.HW)
+            statusBannerText = "HW Mode + HW Tunnel ON (Saved Permanently)"
+        } else {
+            statusBannerText = if (enabled) {
+                "HW Video Tunneling ON (Saved Permanently)"
+            } else {
+                "HW Video Tunneling OFF (Saved Permanently)"
+            }
+        }
+        showHud = true
+        hudTrigger++
     }
 
     fun cycleAspectCropMode() {
@@ -652,12 +667,7 @@ fun TvVideoPlayerScreen(
                 initializationDurationMs: Long
             ) {
                 decoderNameText = decoderName
-                val lower = decoderName.lowercase(Locale.US)
-                val isSoftware = lower.startsWith("omx.google.") ||
-                    lower.startsWith("c2.android.") ||
-                    lower.contains(".sw.") ||
-                    lower.contains("software") ||
-                    lower.contains("ffmpeg")
+                val isSoftware = AdaptiveMediaCodecSelector.isSoftwareCodecName(decoderName)
                 decoderBadge = if (isSoftware) "SW" else "HW"
             }
         }
@@ -672,8 +682,8 @@ fun TvVideoPlayerScreen(
         }
     }
 
-    // Load active stream when activeStreamId or reloadNonce changes
-    LaunchedEffect(activeStreamId, reloadNonce, session.sessionId) {
+    // Load active stream when exoPlayer (e.g. decoder mode switch), activeStreamId, or reloadNonce changes
+    LaunchedEffect(exoPlayer, activeStreamId, reloadNonce, session.sessionId) {
         val targetId = activeStreamId ?: return@LaunchedEffect
         val baseStream = streamOverride?.takeIf { it.id == targetId }
             ?: latestSession.streams.firstOrNull { it.id == targetId }
@@ -689,7 +699,12 @@ fun TvVideoPlayerScreen(
         playbackError = null
         isBuffering = true
         hasRenderedFirstFrame = false
-        dataSourceFactory.clearRedirects()
+
+        val nextKey = "${baseStream.id}|${baseStream.url}|$reloadNonce"
+        if (lastLoadedStreamKey != nextKey) {
+            dataSourceFactory.clearRedirects()
+            lastLoadedStreamKey = nextKey
+        }
 
         // If this is a lazy Stalker backup candidate, mint its fresh create_link URL right now!
         val stream = if (baseStream.isLazyStalkerUrl && baseStream.stalkerMeta != null) {
@@ -700,6 +715,7 @@ fun TvVideoPlayerScreen(
                 return@LaunchedEffect
             }
             streamOverride = activated
+            lastLoadedStreamKey = "${activated.id}|${activated.url}|$reloadNonce"
             activated
         } else {
             baseStream
@@ -733,8 +749,8 @@ fun TvVideoPlayerScreen(
         exoPlayer.playWhenReady = true
     }
 
-    // Release player, audio enhancer, and OkHttp sockets immediately on exit or session swap
-    DisposableEffect(exoPlayer, playerHttpClient) {
+    // Release ExoPlayer + audio enhancer whenever decoder mode switches or player exits
+    DisposableEffect(exoPlayer) {
         onDispose {
             runCatching {
                 onSaveProgress(exoPlayer.currentPosition, exoPlayer.duration.coerceAtLeast(0L))
@@ -749,6 +765,12 @@ fun TvVideoPlayerScreen(
                 exoPlayer.clearMediaItems()
                 exoPlayer.release()
             }
+        }
+    }
+
+    // Release OkHttp sockets only when leaving the playback session
+    DisposableEffect(playerHttpClient) {
+        onDispose {
             runCatching {
                 playerHttpClient.dispatcher.cancelAll()
                 playerHttpClient.connectionPool.evictAll()
@@ -1039,7 +1061,7 @@ fun TvVideoPlayerScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            // Hardware / Software Decoder Badge
+                            // Hardware / Software / Auto Decoder Badge
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(4.dp))
@@ -1047,7 +1069,11 @@ fun TvVideoPlayerScreen(
                                     .padding(horizontal = 7.dp, vertical = 2.dp)
                             ) {
                                 Text(
-                                    text = "$decoderBadge DECODER",
+                                    text = if (decoderMode == VideoDecoderMode.AUTO) {
+                                        "AUTO • $decoderBadge"
+                                    } else {
+                                        "$decoderBadge DECODER"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color.Black,
                                     fontWeight = FontWeight.Bold
@@ -1408,45 +1434,64 @@ fun TvVideoPlayerScreen(
                                         border = BorderStroke(1.dp, TvColors.SubtleBorder),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        Column(
+                                            verticalArrangement = Arrangement.spacedBy(12.dp),
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(horizontal = 16.dp, vertical = 14.dp)
                                         ) {
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                                modifier = Modifier.weight(1f)
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                modifier = Modifier.fillMaxWidth()
                                             ) {
-                                                Icon(
-                                                    imageVector = TvIcons.Hd,
-                                                    contentDescription = null,
-                                                    tint = if (decoderBadge == "HW") TvColors.MatchGreen else TvColors.GoldAccent,
-                                                    modifier = Modifier.size(28.dp)
-                                                )
-                                                Column {
-                                                    Text(
-                                                        text = "Hardware Picture Engine: $decoderBadge (${resolutionBadge.ifBlank { "Auto" }} ${colorSpaceBadge.ifBlank { "Wide Color" }})",
-                                                        style = MaterialTheme.typography.titleMedium,
-                                                        color = Color.White
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = TvIcons.Hd,
+                                                        contentDescription = null,
+                                                        tint = if (decoderBadge == "HW") TvColors.MatchGreen else TvColors.GoldAccent,
+                                                        modifier = Modifier.size(28.dp)
                                                     )
-                                                    Text(
-                                                        text = "Active Codec: $decoderNameText • Native SurfaceView HDR/BT.2020 Pipeline",
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                        color = TvColors.TextSecondary,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
+                                                    Column {
+                                                        Text(
+                                                            text = "Video Decoder: ${decoderMode.title} • Active: $decoderBadge (${resolutionBadge.ifBlank { "Auto" }} ${colorSpaceBadge.ifBlank { "Wide Color" }})",
+                                                            style = MaterialTheme.typography.titleMedium,
+                                                            color = Color.White
+                                                        )
+                                                        Text(
+                                                            text = "Active Codec: $decoderNameText • Saved permanently across all movies",
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            color = TvColors.TextSecondary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
                                                 }
                                             }
-                                            TvFilterChip(
-                                                label = if (hwTunnelingEnabled) "HW Tunnel: ON" else "HW Tunnel: OFF",
-                                                selected = hwTunnelingEnabled,
-                                                onClick = { applyHwTunneling(!hwTunnelingEnabled) },
-                                                testTagName = "tv_hw_tunnel_toggle"
-                                            )
+
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                VideoDecoderMode.entries.forEach { mode ->
+                                                    TvFilterChip(
+                                                        label = mode.title,
+                                                        selected = decoderMode == mode,
+                                                        onClick = { selectDecoderMode(mode) },
+                                                        testTagName = "tv_decoder_mode_${mode.name.lowercase()}"
+                                                    )
+                                                }
+                                                TvFilterChip(
+                                                    label = if (hwTunnelingEnabled) "HW Tunnel: ON" else "HW Tunnel: OFF",
+                                                    selected = hwTunnelingEnabled && decoderMode != VideoDecoderMode.SW,
+                                                    onClick = { applyHwTunneling(!hwTunnelingEnabled) },
+                                                    testTagName = "tv_hw_tunnel_toggle"
+                                                )
+                                            }
                                         }
                                     }
                                 }

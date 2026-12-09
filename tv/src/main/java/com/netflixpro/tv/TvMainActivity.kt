@@ -214,6 +214,8 @@ private fun NetflixProTvAppRoot(
                             onToggleGistEnabled = { viewModel.setGistEnabled(it) },
                             onTogglePreferHindi = { viewModel.setPreferHindiAudio(it) },
                             onToggleFilterSoaps = { viewModel.setFilterDailySoaps(it) },
+                            onSetDecoderMode = { viewModel.setVideoDecoderMode(it) },
+                            onToggleHwTunneling = { viewModel.setHwTunnelingEnabled(it) },
                             onSaveSource = { viewModel.saveSource(it) },
                             onToggleSourceEnabled = { id, enabled -> viewModel.toggleSourceEnabled(id, enabled) },
                             onDeleteSource = { viewModel.deleteSource(it) },
@@ -264,6 +266,10 @@ private fun NetflixProTvAppRoot(
         if (playbackSession != null) {
             TvVideoPlayerScreen(
                 session = playbackSession,
+                decoderMode = uiState.preferences.videoDecoderMode,
+                hwTunnelingEnabled = uiState.preferences.hwTunnelingEnabled,
+                onSetDecoderMode = { viewModel.setVideoDecoderMode(it) },
+                onSetHwTunneling = { viewModel.setHwTunnelingEnabled(it) },
                 onSelectStream = { viewModel.switchActiveStream(it) },
                 onPlayNextEpisode = { viewModel.playNextEpisode() },
                 onSaveProgress = { pos, dur -> viewModel.savePlaybackProgress(pos, dur) },

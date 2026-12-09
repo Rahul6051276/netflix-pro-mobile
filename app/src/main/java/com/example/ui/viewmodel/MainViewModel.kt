@@ -9,6 +9,7 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.AppPreferences
 import com.example.data.local.SavedSourceEntity
 import com.example.data.local.SettingsDataStore
+import com.example.data.local.VideoDecoderMode
 import com.example.data.model.CatalogRow
 import com.example.data.model.ContinueWatchingItem
 import com.example.data.model.EpisodeInfo
@@ -679,6 +680,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setPreferHindiAudio(enabled: Boolean) {
         viewModelScope.launch {
             repository.setPreferHindiAudio(enabled)
+        }
+    }
+
+    fun setVideoDecoderMode(mode: VideoDecoderMode) {
+        viewModelScope.launch {
+            repository.setVideoDecoderMode(mode)
+        }
+    }
+
+    fun setHwTunnelingEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setHwTunnelingEnabled(enabled)
         }
     }
 

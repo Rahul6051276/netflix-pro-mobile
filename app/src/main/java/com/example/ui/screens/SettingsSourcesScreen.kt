@@ -3,6 +3,7 @@ package com.example.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,6 +63,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.AppPreferences
 import com.example.data.local.SavedSourceEntity
+import com.example.data.local.VideoDecoderMode
 import com.example.data.model.SourceEngine
 import com.example.data.remote.TmdbConfig
 import com.example.ui.theme.NetflixBackground
@@ -92,6 +94,8 @@ fun SettingsSourcesScreen(
     onDeleteIndividualSource: (Long) -> Unit,
     onSetFilterSoaps: (Boolean) -> Unit,
     onSetPreferHindi: (Boolean) -> Unit,
+    onSetDecoderMode: (VideoDecoderMode) -> Unit = {},
+    onSetHwTunneling: (Boolean) -> Unit = {},
     onClearCache: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -444,6 +448,72 @@ fun SettingsSourcesScreen(
                             checked = preferences.preferHindiAudio,
                             onCheckedChange = onSetPreferHindi,
                             testTag = "prefer_hindi_switch"
+                        )
+
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(NetflixSurfaceVariant)
+                                .padding(12.dp)
+                        ) {
+                            Text(
+                                text = "Video Decoder Mode (Permanent)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = NetflixTextPrimary
+                            )
+                            Text(
+                                text = preferences.videoDecoderMode.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = NetflixTextSecondary
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                VideoDecoderMode.entries.forEach { mode ->
+                                    val selected = preferences.videoDecoderMode == mode
+                                    Surface(
+                                        color = if (selected) NetflixRed else NetflixSurface,
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(
+                                            width = 1.dp,
+                                            color = if (selected) NetflixRed else NetflixDivider
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { onSetDecoderMode(mode) }
+                                            .testTag("settings_decoder_mode_${mode.name.lowercase()}")
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp)
+                                        ) {
+                                            Text(
+                                                text = if (mode == VideoDecoderMode.AUTO) "Auto" else mode.shortLabel,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = Color.White,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        PreferenceSwitchRow(
+                            title = "Hardware Video Tunneling (HW Tunnel)",
+                            subtitle = "Stays permanently ON or OFF for all movies (active in HW and Auto modes)",
+                            checked = preferences.hwTunnelingEnabled && preferences.videoDecoderMode != VideoDecoderMode.SW,
+                            onCheckedChange = { enabled ->
+                                onSetHwTunneling(enabled)
+                                if (enabled && preferences.videoDecoderMode == VideoDecoderMode.SW) {
+                                    onSetDecoderMode(VideoDecoderMode.HW)
+                                }
+                            },
+                            testTag = "hw_tunnel_switch"
                         )
 
                         OutlinedButton(

@@ -50,9 +50,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.netflixpro.tv.data.local.AppPreferences
 import com.netflixpro.tv.data.local.SavedSourceEntity
+import com.netflixpro.tv.data.local.VideoDecoderMode
 import com.netflixpro.tv.data.model.GistProviderBundle
 import com.netflixpro.tv.data.model.SourceEngine
 import com.netflixpro.tv.ui.components.TvActionButton
+import com.netflixpro.tv.ui.components.TvFilterChip
 import com.netflixpro.tv.ui.components.TvIcons
 import com.netflixpro.tv.ui.components.engineBadgeColor
 import com.netflixpro.tv.ui.theme.TvColors
@@ -70,6 +72,8 @@ fun TvSettingsScreen(
     onToggleGistEnabled: (Boolean) -> Unit,
     onTogglePreferHindi: (Boolean) -> Unit,
     onToggleFilterSoaps: (Boolean) -> Unit,
+    onSetDecoderMode: (VideoDecoderMode) -> Unit = {},
+    onToggleHwTunneling: (Boolean) -> Unit = {},
     onSaveSource: (SavedSourceEntity) -> Unit,
     onToggleSourceEnabled: (Long, Boolean) -> Unit,
     onDeleteSource: (Long) -> Unit,
@@ -218,6 +222,43 @@ fun TvSettingsScreen(
                         checked = preferences.filterDailySoaps,
                         onCheckedChange = onToggleFilterSoaps,
                         tag = "tv_toggle_soaps"
+                    )
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(top = 6.dp)
+                    ) {
+                        Text(
+                            text = "Video Decoder Mode (Permanent)",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color.White
+                        )
+                        Text(
+                            text = preferences.videoDecoderMode.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TvColors.TextSecondary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            VideoDecoderMode.entries.forEach { mode ->
+                                TvFilterChip(
+                                    label = mode.title,
+                                    selected = preferences.videoDecoderMode == mode,
+                                    onClick = { onSetDecoderMode(mode) },
+                                    testTagName = "tv_settings_decoder_${mode.name.lowercase()}"
+                                )
+                            }
+                        }
+                    }
+                    TvToggleRow(
+                        title = "Hardware Video Tunneling (HW Tunnel)",
+                        subtitle = "Stays permanently ON or OFF for all movies (active in HW and Auto modes)",
+                        checked = preferences.hwTunnelingEnabled && preferences.videoDecoderMode != VideoDecoderMode.SW,
+                        onCheckedChange = { enabled ->
+                            onToggleHwTunneling(enabled)
+                            if (enabled && preferences.videoDecoderMode == VideoDecoderMode.SW) {
+                                onSetDecoderMode(VideoDecoderMode.HW)
+                            }
+                        },
+                        tag = "tv_toggle_hw_tunnel"
                     )
                     Spacer(Modifier.height(4.dp))
                     if (storageSummary.isNotBlank()) {

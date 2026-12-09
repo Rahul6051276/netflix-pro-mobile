@@ -5,6 +5,7 @@ import com.netflixpro.tv.data.local.AppPreferences
 import com.netflixpro.tv.data.local.ContinueWatchingEntity
 import com.netflixpro.tv.data.local.SavedSourceEntity
 import com.netflixpro.tv.data.local.SettingsDataStore
+import com.netflixpro.tv.data.local.VideoDecoderMode
 import com.netflixpro.tv.data.local.WatchlistEntity
 import com.netflixpro.tv.data.model.CatalogRow
 import com.netflixpro.tv.data.model.CatalogRowStyle
@@ -377,6 +378,8 @@ class NetflixProTvRepository(
     suspend fun setGistEnabled(enabled: Boolean) { settingsStore.setGistEnabled(enabled); if (!enabled) cachedGistBundle = null }
     suspend fun setFilterDailySoaps(enabled: Boolean) { settingsStore.setFilterDailySoaps(enabled); tmdbClient.clearMemoryCache(); appDao.clearCatalogCache() }
     suspend fun setPreferHindiAudio(enabled: Boolean) { settingsStore.setPreferHindiAudio(enabled) }
+    suspend fun setVideoDecoderMode(mode: VideoDecoderMode) { settingsStore.setVideoDecoderMode(mode) }
+    suspend fun setHwTunnelingEnabled(enabled: Boolean) { settingsStore.setHwTunnelingEnabled(enabled) }
     suspend fun refreshStalkerStream(
         stream: ResolvedStream,
         forceReAuth: Boolean = false,

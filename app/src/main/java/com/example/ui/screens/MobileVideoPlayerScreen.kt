@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -55,6 +56,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -79,6 +82,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -94,23 +98,29 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.example.data.local.VideoDecoderMode
 import com.example.data.model.PlaybackSession
 import com.example.data.model.ResolvedStream
 import com.example.data.model.SourceEngine
 import com.example.data.remote.NetworkClients
 import com.example.data.remote.RedirectCachingDataSource
+import com.example.player.AdaptiveMediaCodecSelector
+import com.example.ui.theme.NetflixDivider
 import com.example.ui.theme.NetflixGold
 import com.example.ui.theme.NetflixMatchGreen
 import com.example.ui.theme.NetflixRed
 import com.example.ui.theme.NetflixSurface
+import com.example.ui.theme.NetflixSurfaceVariant
 import com.example.ui.theme.NetflixTextPrimary
 import com.example.ui.theme.NetflixTextSecondary
 import kotlinx.coroutines.Job
@@ -127,6 +137,10 @@ private enum class AspectMode(val label: String, val resizeMode: Int) {
 @Composable
 fun MobileVideoPlayerScreen(
     session: PlaybackSession,
+    decoderMode: VideoDecoderMode = VideoDecoderMode.AUTO,
+    hwTunnelingEnabled: Boolean = false,
+    onSetDecoderMode: (VideoDecoderMode) -> Unit = {},
+    onSetHwTunneling: (Boolean) -> Unit = {},
     onClose: () -> Unit,
     onSaveProgress: (positionMs: Long, durationMs: Long) -> Unit,
     onNextEpisode: () -> Unit,
@@ -179,10 +193,22 @@ fun MobileVideoPlayerScreen(
     var showStreamsDrawer by remember { mutableStateOf(false) }
     var showAudioDialog by remember { mutableStateOf(false) }
     var showSubtitleDialog by remember { mutableStateOf(false) }
+    var showDecoderDialog by remember { mutableStateOf(false) }
     var aspectMode by remember { mutableStateOf(AspectMode.FIT) }
 
     // Live diagnostics badges
-    var decoderBadge by remember { mutableStateOf("HW") }
+    var decoderBadge by remember(decoderMode) {
+        mutableStateOf(if (decoderMode == VideoDecoderMode.SW) "SW" else "HW")
+    }
+    var decoderNameText by remember(decoderMode) {
+        mutableStateOf(
+            when (decoderMode) {
+                VideoDecoderMode.AUTO -> "Auto MediaCodec (HW + SW)"
+                VideoDecoderMode.HW -> "Hardware MediaCodec"
+                VideoDecoderMode.SW -> "Software MediaCodec"
+            }
+        )
+    }
     var resolutionBadge by remember { mutableStateOf("") }
     var statusToast by remember { mutableStateOf<String?>(null) }
 
@@ -207,13 +233,34 @@ fun MobileVideoPlayerScreen(
 
     // Dedicated HTTP/1.1 OkHttp client + RedirectCachingDataSource so Stalker VOD Range seeks
     // route straight to the resolved edge server instead of hitting a consumed single-use play_token.
-    val okHttpClient = remember { NetworkClients.createPlayerHttpClient() }
+    val okHttpClient = remember(session.sessionId) { NetworkClients.createPlayerHttpClient() }
     val dataSourceFactory = remember(okHttpClient) {
         RedirectCachingDataSource.Factory(OkHttpDataSource.Factory(okHttpClient))
     }
 
-    // Build ExoPlayer with CBR-seeking extractors + tolerant retry policy + keyframe-aligned seek
-    val exoPlayer = remember {
+    // TrackSelector with persistent HW Video Tunneling preference
+    val trackSelector = remember(session.sessionId, decoderMode) {
+        DefaultTrackSelector(context).apply {
+            parameters = buildUponParameters()
+                .setTunnelingEnabled(hwTunnelingEnabled && decoderMode != VideoDecoderMode.SW)
+                .build()
+        }
+    }
+
+    LaunchedEffect(trackSelector, hwTunnelingEnabled, decoderMode) {
+        val effectiveTunnel = hwTunnelingEnabled && decoderMode != VideoDecoderMode.SW
+        trackSelector.parameters = trackSelector.buildUponParameters()
+            .setTunnelingEnabled(effectiveTunnel)
+            .build()
+    }
+
+    // Build ExoPlayer with permanent AdaptiveMediaCodecSelector (AUTO / HW / SW) + CBR-seeking extractors
+    val exoPlayer = remember(session.sessionId, decoderMode) {
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+            .setMediaCodecSelector(AdaptiveMediaCodecSelector(decoderMode))
+            .setEnableDecoderFallback(true)
+
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 10_000, // minBufferMs
@@ -232,13 +279,46 @@ fun MobileVideoPlayerScreen(
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
             .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(4))
 
-        ExoPlayer.Builder(context)
+        ExoPlayer.Builder(context, renderersFactory)
+            .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
             .build().apply {
                 setSeekParameters(SeekParameters.CLOSEST_SYNC)
                 playWhenReady = true
             }
+    }
+
+    var lastLoadedStreamKey by remember(session.sessionId) { mutableStateOf<String?>(null) }
+
+    fun selectDecoderMode(newMode: VideoDecoderMode) {
+        if (newMode == decoderMode) return
+        val savedPos = exoPlayer.currentPosition.coerceAtLeast(currentPositionMs)
+        if (savedPos > 0L) {
+            pendingResumePositionMs = savedPos
+            lastIntendedPositionMs = savedPos
+        }
+        onSetDecoderMode(newMode)
+        statusToast = "Decoder: ${newMode.title} (Saved Permanently)"
+    }
+
+    fun toggleHwTunneling(enabled: Boolean) {
+        onSetHwTunneling(enabled)
+        if (enabled && decoderMode == VideoDecoderMode.SW) {
+            val savedPos = exoPlayer.currentPosition.coerceAtLeast(currentPositionMs)
+            if (savedPos > 0L) {
+                pendingResumePositionMs = savedPos
+                lastIntendedPositionMs = savedPos
+            }
+            onSetDecoderMode(VideoDecoderMode.HW)
+            statusToast = "HW Mode + HW Tunnel ON (Saved Permanently)"
+        } else {
+            statusToast = if (enabled) {
+                "HW Video Tunneling ON (Saved Permanently)"
+            } else {
+                "HW Video Tunneling OFF (Saved Permanently)"
+            }
+        }
     }
 
     // Coalesced relative seek (rapid +10s / -10s taps issue ONE clean Range request on single-connection IPTV servers)
@@ -268,7 +348,36 @@ fun MobileVideoPlayerScreen(
         exoPlayer.seekTo(clamped)
     }
 
-    // Enter fullscreen landscape immersive mode & keep screen on; release ALL player resources immediately on exit/back
+    // Release ExoPlayer & LoudnessEnhancer whenever decoderMode switches or player exits
+    DisposableEffect(exoPlayer) {
+        onDispose {
+            runCatching {
+                onSaveProgress(exoPlayer.currentPosition, exoPlayer.duration.coerceAtLeast(0L))
+            }
+            runCatching {
+                loudnessEnhancer?.enabled = false
+                loudnessEnhancer?.release()
+            }
+            loudnessEnhancer = null
+            runCatching {
+                exoPlayer.stop()
+                exoPlayer.clearMediaItems()
+                exoPlayer.release()
+            }
+        }
+    }
+
+    // Release OkHttp sockets only when exiting this session
+    DisposableEffect(okHttpClient) {
+        onDispose {
+            runCatching {
+                okHttpClient.dispatcher.cancelAll()
+                okHttpClient.connectionPool.evictAll()
+            }
+        }
+    }
+
+    // Enter fullscreen landscape immersive mode & keep screen on; restore orientation on exit
     DisposableEffect(Unit) {
         val prevOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         activity?.let { act ->
@@ -280,21 +389,6 @@ fun MobileVideoPlayerScreen(
             controller.hide(WindowInsetsCompat.Type.systemBars())
         }
         onDispose {
-            onSaveProgress(exoPlayer.currentPosition, exoPlayer.duration.coerceAtLeast(0L))
-            runCatching {
-                loudnessEnhancer?.enabled = false
-                loudnessEnhancer?.release()
-            }
-            loudnessEnhancer = null
-            runCatching {
-                exoPlayer.stop()
-                exoPlayer.clearMediaItems()
-                exoPlayer.release()
-            }
-            runCatching {
-                okHttpClient.dispatcher.cancelAll()
-                okHttpClient.connectionPool.evictAll()
-            }
             activity?.let { act ->
                 act.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val lp = act.window.attributes
@@ -480,11 +574,8 @@ fun MobileVideoPlayerScreen(
                 initializedTimestampMs: Long,
                 initializationDurationMs: Long
             ) {
-                val lower = decoderName.lowercase()
-                val isSoftware = lower.contains("omx.google") ||
-                    lower.contains("c2.android") ||
-                    lower.contains("sw") ||
-                    lower.contains("ffmpeg")
+                decoderNameText = decoderName
+                val isSoftware = AdaptiveMediaCodecSelector.isSoftwareCodecName(decoderName)
                 decoderBadge = if (isSoftware) "SW" else "HW"
             }
         }
@@ -499,8 +590,8 @@ fun MobileVideoPlayerScreen(
         }
     }
 
-    // Load stream when activeStreamId or reloadNonce changes (never disrupted when additional sources arrive!)
-    LaunchedEffect(activeStreamId, reloadNonce, session.sessionId) {
+    // Load stream when exoPlayer (e.g. decoder mode change), activeStreamId, or reloadNonce changes
+    LaunchedEffect(exoPlayer, activeStreamId, reloadNonce, session.sessionId) {
         val targetId = activeStreamId ?: return@LaunchedEffect
         val baseStream = streamOverride?.takeIf { it.id == targetId }
             ?: latestSession.streams.firstOrNull { it.id == targetId }
@@ -512,7 +603,11 @@ fun MobileVideoPlayerScreen(
             else latestSession.startPositionMs
 
         isBuffering = true
-        dataSourceFactory.clearRedirects()
+        val nextKey = "${baseStream.id}|${baseStream.url}|$reloadNonce"
+        if (lastLoadedStreamKey != nextKey) {
+            dataSourceFactory.clearRedirects()
+            lastLoadedStreamKey = nextKey
+        }
 
         // If this is a lazy Stalker backup candidate, mint its fresh create_link URL right now!
         val stream = if (baseStream.isLazyStalkerUrl && baseStream.stalkerMeta != null) {
@@ -523,6 +618,7 @@ fun MobileVideoPlayerScreen(
                 return@LaunchedEffect
             }
             streamOverride = activated
+            lastLoadedStreamKey = "${activated.id}|${activated.url}|$reloadNonce"
             activated
         } else {
             baseStream
@@ -591,8 +687,8 @@ fun MobileVideoPlayerScreen(
     }
 
     // Auto-hide controls while playing
-    LaunchedEffect(controlsVisible, isPlaying, showStreamsDrawer, isLocked) {
-        if (controlsVisible && isPlaying && !showStreamsDrawer && !isLocked) {
+    LaunchedEffect(controlsVisible, isPlaying, showStreamsDrawer, showDecoderDialog, isLocked) {
+        if (controlsVisible && isPlaying && !showStreamsDrawer && !showDecoderDialog && !isLocked) {
             delay(4500L)
             controlsVisible = false
         }
@@ -725,7 +821,10 @@ fun MobileVideoPlayerScreen(
                 }
             },
             update = { view ->
-                view.resizeMode = aspectMode.resizeMode
+                if (view.player !== exoPlayer) view.player = exoPlayer
+                if (view.resizeMode != aspectMode.resizeMode) {
+                    view.resizeMode = aspectMode.resizeMode
+                }
             },
             modifier = Modifier.fillMaxSize()
         )
@@ -951,11 +1050,13 @@ fun MobileVideoPlayerScreen(
                         }
                     }
 
-                    // HW / SW Decoder Badge
+                    // Clickable HW / SW / AUTO Decoder Badge (opens permanent decoder settings)
                     PlayerInfoBadge(
-                        text = decoderBadge,
+                        text = if (decoderMode == VideoDecoderMode.AUTO) "AUTO • $decoderBadge" else decoderBadge,
                         accent = if (decoderBadge == "HW") NetflixMatchGreen else NetflixGold,
-                        modifier = Modifier.testTag("player_decoder_badge")
+                        modifier = Modifier
+                            .clickable { showDecoderDialog = true }
+                            .testTag("player_decoder_badge")
                     )
 
                     // Live Video Resolution Badge (4K, 1080p, 720p...)
@@ -1139,6 +1240,13 @@ fun MobileVideoPlayerScreen(
                             modifier = Modifier.testTag("player_aspect_button")
                         )
                         PlayerBottomAction(
+                            icon = Icons.Default.Tune,
+                            label = decoderMode.shortLabel,
+                            accent = if (decoderBadge == "HW") NetflixMatchGreen else NetflixGold,
+                            onClick = { showDecoderDialog = true },
+                            modifier = Modifier.testTag("player_decoder_button")
+                        )
+                        PlayerBottomAction(
                             icon = Icons.Default.Audiotrack,
                             label = "Audio",
                             onClick = { showAudioDialog = true },
@@ -1244,6 +1352,165 @@ fun MobileVideoPlayerScreen(
             },
             onDismiss = { showSubtitleDialog = false }
         )
+    }
+
+    // Permanent Video Decoder (AUTO / HW / SW) + HW Tunneling Dialog
+    if (showDecoderDialog) {
+        DecoderSettingsDialog(
+            selectedMode = decoderMode,
+            activeBadge = decoderBadge,
+            activeCodecName = decoderNameText,
+            hwTunnelingEnabled = hwTunnelingEnabled,
+            onSelectMode = { mode ->
+                selectDecoderMode(mode)
+                showDecoderDialog = false
+            },
+            onToggleHwTunneling = { enabled ->
+                toggleHwTunneling(enabled)
+            },
+            onDismiss = { showDecoderDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun DecoderSettingsDialog(
+    selectedMode: VideoDecoderMode,
+    activeBadge: String,
+    activeCodecName: String,
+    hwTunnelingEnabled: Boolean,
+    onSelectMode: (VideoDecoderMode) -> Unit,
+    onToggleHwTunneling: (Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = NetflixSurface,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, NetflixDivider),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("player_decoder_dialog")
+        ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(18.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Video Decoder (Permanent)",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = NetflixTextPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Active: $activeBadge • $activeCodecName",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NetflixTextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                VideoDecoderMode.entries.forEach { mode ->
+                    val isSelected = selectedMode == mode
+                    Surface(
+                        color = if (isSelected) NetflixRed.copy(alpha = 0.18f) else NetflixSurfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) NetflixRed else NetflixDivider
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectMode(mode) }
+                            .testTag("player_decoder_mode_${mode.name.lowercase()}")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = mode.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (isSelected) Color.White else NetflixTextPrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = mode.description,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = NetflixTextSecondary
+                                )
+                            }
+                            if (isSelected) {
+                                Text(
+                                    text = "ACTIVE",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = NetflixMatchGreen,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(start = 8.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Surface(
+                    color = NetflixSurfaceVariant,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, NetflixDivider),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "HW Video Tunneling",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = NetflixTextPrimary
+                            )
+                            Text(
+                                text = "Stays permanently ON or OFF for all movies (HW / Auto mode)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NetflixTextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = hwTunnelingEnabled && selectedMode != VideoDecoderMode.SW,
+                            onCheckedChange = onToggleHwTunneling,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = NetflixRed
+                            ),
+                            modifier = Modifier.testTag("player_hw_tunnel_switch")
+                        )
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = onDismiss,
+                    border = BorderStroke(1.dp, NetflixDivider),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("player_decoder_dialog_close")
+                ) {
+                    Text("Done", color = NetflixTextPrimary)
+                }
+            }
+        }
     }
 }
 

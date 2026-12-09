@@ -15,11 +15,40 @@ private val Context.netflixProTvDataStore: DataStore<Preferences> by preferences
     name = "netflix_pro_tv_settings"
 )
 
+enum class VideoDecoderMode(
+    val shortLabel: String,
+    val title: String,
+    val description: String
+) {
+    AUTO(
+        shortLabel = "AUTO",
+        title = "Auto (HW + SW)",
+        description = "Automatically picks the best hardware or software decoder for each video"
+    ),
+    HW(
+        shortLabel = "HW",
+        title = "HW (Hardware)",
+        description = "Permanently uses hardware acceleration for smooth 4K/HDR playback"
+    ),
+    SW(
+        shortLabel = "SW",
+        title = "SW (Software)",
+        description = "Permanently uses software decoding for tricky or unsupported codecs"
+    );
+
+    companion object {
+        fun fromStored(raw: String?): VideoDecoderMode =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: AUTO
+    }
+}
+
 data class AppPreferences(
     val gistUrl: String = SettingsDataStore.DEFAULT_GIST_URL,
     val gistEnabled: Boolean = true,
     val filterDailySoaps: Boolean = true,
-    val preferHindiAudio: Boolean = true
+    val preferHindiAudio: Boolean = true,
+    val videoDecoderMode: VideoDecoderMode = VideoDecoderMode.AUTO,
+    val hwTunnelingEnabled: Boolean = false
 )
 
 class SettingsDataStore(private val context: Context) {
@@ -29,7 +58,9 @@ class SettingsDataStore(private val context: Context) {
             gistUrl = normalizeGistUrl(prefs[KEY_GIST_URL]),
             gistEnabled = prefs[KEY_GIST_ENABLED] ?: true,
             filterDailySoaps = prefs[KEY_FILTER_SOAPS] ?: true,
-            preferHindiAudio = prefs[KEY_PREFER_HINDI] ?: true
+            preferHindiAudio = prefs[KEY_PREFER_HINDI] ?: true,
+            videoDecoderMode = VideoDecoderMode.fromStored(prefs[KEY_VIDEO_DECODER_MODE]),
+            hwTunnelingEnabled = prefs[KEY_HW_TUNNELING_ENABLED] ?: false
         )
     }
 
@@ -66,6 +97,18 @@ class SettingsDataStore(private val context: Context) {
         }
     }
 
+    suspend fun setVideoDecoderMode(mode: VideoDecoderMode) {
+        context.netflixProTvDataStore.edit { prefs ->
+            prefs[KEY_VIDEO_DECODER_MODE] = mode.name
+        }
+    }
+
+    suspend fun setHwTunnelingEnabled(enabled: Boolean) {
+        context.netflixProTvDataStore.edit { prefs ->
+            prefs[KEY_HW_TUNNELING_ENABLED] = enabled
+        }
+    }
+
     companion object {
         const val DEFAULT_GIST_URL =
             "https://gist.githubusercontent.com/Rahul6051276/239654d65b2124bffd0ea21b5251dc02/raw/providers.json"
@@ -97,5 +140,7 @@ class SettingsDataStore(private val context: Context) {
         private val KEY_GIST_ENABLED = booleanPreferencesKey("gist_enabled")
         private val KEY_FILTER_SOAPS = booleanPreferencesKey("filter_daily_soaps")
         private val KEY_PREFER_HINDI = booleanPreferencesKey("prefer_hindi_audio")
+        private val KEY_VIDEO_DECODER_MODE = stringPreferencesKey("video_decoder_mode")
+        private val KEY_HW_TUNNELING_ENABLED = booleanPreferencesKey("hw_tunneling_enabled")
     }
 }
