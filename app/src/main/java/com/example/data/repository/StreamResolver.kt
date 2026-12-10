@@ -7,6 +7,7 @@ import com.example.data.model.MediaItem
 import com.example.data.model.MediaType
 import com.example.data.model.ResolvedStream
 import com.example.data.model.SourceEngine
+import com.example.data.model.SourceScanEntry
 import com.example.data.model.StalkerPortalConfig
 import com.example.data.model.StremioAddonConfig
 import com.example.data.model.XtreamAccountConfig
@@ -32,7 +33,8 @@ data class ProgressiveStreamEvent(
     val completedSources: Int = 0,
     val totalSources: Int = 0,
     val statusMessage: String = "",
-    val isFinished: Boolean = false
+    val isFinished: Boolean = false,
+    val scanEntry: SourceScanEntry? = null
 )
 
 /**
@@ -64,15 +66,20 @@ class StreamResolver(
 
         val xtreamAccounts = buildList {
             savedSources.filter { it.isEnabled && it.engine == SourceEngine.XTREAM }.forEach { s ->
-                val cleanUrl = XtreamClient.normalizeBaseUrl(s.url)
-                if (cleanUrl.isNotBlank() && s.username.isNotBlank() && s.password.isNotBlank()) {
+                val extracted = if (s.username.isBlank() || s.password.isBlank()) {
+                    XtreamClient.extractCredentialsFromUrl(s.url)
+                } else null
+                val cleanUrl = extracted?.first ?: XtreamClient.normalizeBaseUrl(s.url)
+                val finalUser = s.username.trim().ifBlank { extracted?.second.orEmpty() }
+                val finalPass = s.password.trim().ifBlank { extracted?.third.orEmpty() }
+                if (cleanUrl.isNotBlank() && finalUser.isNotBlank() && finalPass.isNotBlank()) {
                     add(
                         XtreamAccountConfig(
                             id = "saved_xtream_${s.id}",
                             name = s.label.ifBlank { "Xtream IPTV" },
                             baseUrl = cleanUrl,
-                            username = s.username.trim(),
-                            password = s.password.trim(),
+                            username = finalUser,
+                            password = finalPass,
                             fromGist = false,
                             enabled = true
                         )
@@ -217,16 +224,23 @@ class StreamResolver(
 
             val done = completedCounter.incrementAndGet()
             val msg = if (verified.isNotEmpty()) {
-                "Found ${verified.size} stream(s) on $sourceLabel ($done/$totalTasks)"
+                "Found ${verified.size} ${engine.badge} link(s) on $sourceLabel ($done/$totalTasks)"
             } else {
-                "Checked $sourceLabel ($done/$totalTasks)…"
+                "Checked ${engine.badge} $sourceLabel ($done/$totalTasks)…"
             }
+            val entry = SourceScanEntry(
+                sourceName = sourceLabel,
+                engine = engine,
+                foundCount = verified.size,
+                note = if (verified.isNotEmpty()) "${verified.size} link(s) found" else "No matching title on this server"
+            )
             send(
                 ProgressiveStreamEvent(
                     newStreams = verified,
                     completedSources = done,
                     totalSources = totalTasks,
-                    statusMessage = msg
+                    statusMessage = msg,
+                    scanEntry = entry
                 )
             )
         }
@@ -333,10 +347,13 @@ class StreamResolver(
             })
         }
 
+        // Phase 1: Complete IPTV (Direct + Xtream + Stalker) first, then run Stremio Phase 2
+        jobs.joinAll()
+
         // 4. Parallel Stremio Addons (IMDb / TMDB) with strict donate/info/title mismatch filtering
-        if (stremioEligible) {
-            stremioAddons.forEach { addon ->
-                jobs.add(launch {
+        if (stremioEligible && stremioAddons.isNotEmpty()) {
+            val stremioJobs = stremioAddons.map { addon ->
+                launch {
                     val found = withTimeoutOrNull(9_000L) {
                         stremioClient.resolveStreams(
                             addon = addon,
@@ -353,11 +370,10 @@ class StreamResolver(
                         )
                     }.orEmpty()
                     verifyAndEmit(addon.name, SourceEngine.STREMIO, found)
-                })
+                }
             }
+            stremioJobs.joinAll()
         }
-
-        jobs.joinAll()
 
         send(
             ProgressiveStreamEvent(

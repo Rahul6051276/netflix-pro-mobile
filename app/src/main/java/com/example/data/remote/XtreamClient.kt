@@ -1077,5 +1077,30 @@ class XtreamClient(
             }
             return trimmed
         }
+
+        /**
+         * Extracts `(baseUrl, username, password)` if a user pasted a full Xtream M3U/API link
+         * like `http://host:port/get.php?username=USER&password=PASS&type=m3u_plus`.
+         */
+        fun extractCredentialsFromUrl(rawUrl: String): Triple<String, String, String>? {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isBlank() || !trimmed.contains("?")) return null
+            val candidate = if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+                trimmed
+            } else {
+                "http://$trimmed"
+            }
+            val parsed = candidate.toHttpUrlOrNull() ?: return null
+            val user = parsed.queryParameter("username")?.trim()
+                ?.ifBlank { parsed.queryParameter("user")?.trim() }
+                .orEmpty()
+            val pass = parsed.queryParameter("password")?.trim()
+                ?.ifBlank { parsed.queryParameter("pass")?.trim() }
+                .orEmpty()
+            if (user.isBlank() || pass.isBlank()) return null
+            val cleanBase = normalizeBaseUrl(candidate)
+            if (cleanBase.isBlank()) return null
+            return Triple(cleanBase, user, pass)
+        }
     }
 }

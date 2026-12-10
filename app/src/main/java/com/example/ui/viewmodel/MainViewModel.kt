@@ -344,10 +344,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (current?.sessionId == sessionId) current.copy(startPositionMs = savedPos) else current
             }
 
-            // If user taps Watch Now on a Series without selecting an episode, resolve S1E1 or resume episode
+            // If user taps Watch Now on a Series without selecting an episode, resolve S1E1 or resume episode.
+            // Also fetch missing IMDb ID for direct-played movies so Stremio addons always match properly.
             var targetEpisode = episode
             var targetSeasonEpisodes = seasonEpisodes
             var imdbId = _detailState.value.details?.takeIf { it.item.id == item.id }?.imdbId ?: item.imdbId
+
+            if (item.mediaType == MediaType.MOVIE && imdbId.isNullOrBlank() && item.tmdbId != null && item.tmdbId > 0) {
+                val quickDetails = kotlinx.coroutines.withTimeoutOrNull(3_500L) {
+                    runCatching { repository.fetchDetails(item) }.getOrNull()
+                }
+                imdbId = quickDetails?.imdbId ?: imdbId
+            }
 
             if (item.mediaType == MediaType.SERIES && targetEpisode == null) {
                 _playbackSession.update { current ->
@@ -410,8 +418,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         current.streams
                     }
 
+                    val updatedChecked = if (event.scanEntry != null) {
+                        current.checkedSources + event.scanEntry
+                    } else {
+                        current.checkedSources
+                    }
+
                     val finishedEmptyError = if (event.isFinished && mergedStreams.isEmpty()) {
-                        "No playable stream found across active Gist or individual sources. Check Settings → Sources."
+                        val scannedCount = updatedChecked.size.coerceAtLeast(event.totalSources)
+                        if (scannedCount > 0) {
+                            "No playable stream found for '${item.title}' across $scannedCount checked source(s). Tap Sources to inspect checked servers."
+                        } else {
+                            "No active sources configured. Open Settings → Sources to sync Gist or add Xtream/Stalker/Stremio."
+                        }
                     } else {
                         null
                     }
@@ -422,7 +441,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         resolutionStatus = event.statusMessage.ifBlank { current.resolutionStatus },
                         completedSources = event.completedSources,
                         totalSources = event.totalSources,
-                        resolutionError = finishedEmptyError
+                        resolutionError = finishedEmptyError,
+                        checkedSources = updatedChecked
                     )
                 }
             }

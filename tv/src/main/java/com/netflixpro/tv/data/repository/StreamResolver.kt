@@ -7,6 +7,7 @@ import com.netflixpro.tv.data.model.MediaItem
 import com.netflixpro.tv.data.model.MediaType
 import com.netflixpro.tv.data.model.ResolvedStream
 import com.netflixpro.tv.data.model.SourceEngine
+import com.netflixpro.tv.data.model.SourceScanEntry
 import com.netflixpro.tv.data.model.StalkerPortalConfig
 import com.netflixpro.tv.data.model.StremioAddonConfig
 import com.netflixpro.tv.data.model.XtreamAccountConfig
@@ -32,7 +33,8 @@ data class ProgressiveStreamEvent(
     val completedSources: Int = 0,
     val totalSources: Int = 0,
     val statusMessage: String = "",
-    val isFinished: Boolean = false
+    val isFinished: Boolean = false,
+    val scanEntry: SourceScanEntry? = null
 )
 
 class StreamResolver(
@@ -212,7 +214,13 @@ class StreamResolver(
             } else {
                 "Checked ${engine.badge} $sourceLabel ($done/$totalTasks)…"
             }
-            send(ProgressiveStreamEvent(verified, done, totalTasks, msg))
+            val entry = SourceScanEntry(
+                sourceName = sourceLabel,
+                engine = engine,
+                foundCount = verified.size,
+                note = if (verified.isNotEmpty()) "${verified.size} link(s) found" else "No matching title on this server"
+            )
+            send(ProgressiveStreamEvent(verified, done, totalTasks, msg, scanEntry = entry))
         }
 
         // =========================================================================

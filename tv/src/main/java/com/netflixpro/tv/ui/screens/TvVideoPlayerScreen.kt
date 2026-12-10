@@ -165,6 +165,7 @@ fun TvVideoPlayerScreen(
     val coroutineScope = rememberCoroutineScope()
     val playerRootFocusRequester = remember { FocusRequester() }
     val drawerTabFocusRequester = remember { FocusRequester() }
+    val errorActionFocusRequester = remember { FocusRequester() }
     val latestSession by rememberUpdatedState(session)
     val latestRefreshStream by rememberUpdatedState(onRefreshStream)
 
@@ -778,6 +779,16 @@ fun TvVideoPlayerScreen(
         }
     }
 
+    val effectiveError = playbackError ?: session.resolutionError
+
+    // Move D-Pad focus onto the error overlay buttons when playback fails / zero sources found
+    LaunchedEffect(effectiveError, showDrawer) {
+        if (effectiveError != null && !showDrawer) {
+            delay(80L)
+            runCatching { errorActionFocusRequester.requestFocus() }
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -786,6 +797,15 @@ fun TvVideoPlayerScreen(
             .focusable()
             .onPreviewKeyEvent { keyEvent ->
                 if (showDrawer) {
+                    return@onPreviewKeyEvent false
+                }
+                // Let D-Pad navigate Retry Scan / Open Sources / Decoder / Exit freely when an error overlay is shown
+                if (effectiveError != null && activeStream == null) {
+                    if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.Menu) {
+                        showDrawer = true
+                        showHud = true
+                        return@onPreviewKeyEvent true
+                    }
                     return@onPreviewKeyEvent false
                 }
                 if (keyEvent.type == KeyEventType.KeyDown) {
@@ -918,15 +938,14 @@ fun TvVideoPlayerScreen(
         }
 
         // Buffering / Resolving / Error Center Overlay
-        val effectiveError = playbackError ?: session.resolutionError
-        if (isBuffering || activeStream == null || effectiveError != null) {
+        if ((isBuffering || activeStream == null || effectiveError != null) && !showDrawer) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .align(Alignment.Center)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0xD80D0D10))
+                    .background(Color(0xE80D0D10))
                     .padding(horizontal = 28.dp, vertical = 22.dp)
             ) {
                 if (effectiveError == null) {
@@ -954,23 +973,34 @@ fun TvVideoPlayerScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = TvColors.TextSecondary
                     )
+                } else if (session.checkedSources.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Checked ${session.checkedSources.size}/${session.totalSources.coerceAtLeast(session.checkedSources.size)} source(s) • Open Sources to view per-server scan details",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TvColors.TextSecondary
+                    )
                 }
                 if (effectiveError != null) {
                     Spacer(Modifier.height(16.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        if (session.streams.isNotEmpty()) {
-                            TvActionButton(
-                                text = "Open Sources (${session.streams.size})",
-                                icon = TvIcons.Tune,
-                                isPrimary = true,
-                                onClick = { showDrawer = true }
-                            )
-                        }
+                        TvActionButton(
+                            text = "Open Sources (${session.streams.size})",
+                            icon = TvIcons.Tune,
+                            isPrimary = session.streams.isNotEmpty(),
+                            focusRequester = if (session.streams.isNotEmpty()) errorActionFocusRequester else null,
+                            onClick = {
+                                activeDrawerTab = TvDrawerTab.SOURCES
+                                showDrawer = true
+                            },
+                            testTagName = "tv_error_open_sources"
+                        )
                         if (!session.isLiveStream) {
                             TvActionButton(
                                 text = "Retry Scan",
                                 icon = Icons.Rounded.Refresh,
                                 isPrimary = session.streams.isEmpty(),
+                                focusRequester = if (session.streams.isEmpty()) errorActionFocusRequester else null,
                                 onClick = {
                                     recoveryJob?.cancel()
                                     isRecovering = false
@@ -980,14 +1010,26 @@ fun TvVideoPlayerScreen(
                                     playbackError = null
                                     userManuallyPickedStream = false
                                     onRetry()
-                                }
+                                },
+                                testTagName = "tv_error_retry_scan"
                             )
                         }
+                        TvActionButton(
+                            text = "Decoder (${decoderMode.shortLabel})",
+                            icon = TvIcons.Hd,
+                            isPrimary = false,
+                            onClick = {
+                                activeDrawerTab = TvDrawerTab.PICTURE
+                                showDrawer = true
+                            },
+                            testTagName = "tv_error_decoder_button"
+                        )
                         TvActionButton(
                             text = "Exit",
                             icon = Icons.Rounded.Close,
                             isPrimary = false,
-                            onClick = { exitPlayerCleanly() }
+                            onClick = { exitPlayerCleanly() },
+                            testTagName = "tv_error_exit_button"
                         )
                     }
                 }
@@ -1345,19 +1387,101 @@ fun TvVideoPlayerScreen(
                     when (activeDrawerTab) {
                         TvDrawerTab.SOURCES -> {
                             if (session.streams.isEmpty()) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
+                                LazyColumn(
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    contentPadding = PaddingValues(bottom = 12.dp),
                                     modifier = Modifier.fillMaxSize()
                                 ) {
-                                    Text(
-                                        text = if (session.isResolvingMore) {
-                                            session.resolutionStatus.ifBlank { "Scanning Xtream, Stalker & Stremio sources…" }
-                                        } else {
-                                            session.resolutionError ?: "No working sources found for this title."
-                                        },
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = TvColors.TextSecondary
-                                    )
+                                    item(key = "empty_sources_summary") {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(
+                                                text = if (session.isResolvingMore) {
+                                                    session.resolutionStatus.ifBlank { "Scanning Xtream, Stalker & Stremio sources…" }
+                                                } else {
+                                                    session.resolutionError ?: "No working sources matched '${session.mediaItem.title}'."
+                                                },
+                                                style = MaterialTheme.typography.titleMedium,
+                                                color = if (session.isResolvingMore) TvColors.MatchGreen else Color(0xFFFF8A8A),
+                                                modifier = Modifier.weight(1f).padding(end = 12.dp)
+                                            )
+                                            if (!session.isLiveStream && !session.isResolvingMore) {
+                                                TvActionButton(
+                                                    text = "Retry Scan",
+                                                    icon = Icons.Rounded.Refresh,
+                                                    isPrimary = true,
+                                                    onClick = {
+                                                        showDrawer = false
+                                                        recoveryJob?.cancel()
+                                                        isRecovering = false
+                                                        recoveryAttempt = 0
+                                                        streamOverride = null
+                                                        failedStreamIds = emptySet()
+                                                        playbackError = null
+                                                        userManuallyPickedStream = false
+                                                        onRetry()
+                                                    },
+                                                    testTagName = "tv_drawer_retry_scan"
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (session.checkedSources.isNotEmpty()) {
+                                        itemsIndexed(
+                                            session.checkedSources,
+                                            key = { idx, entry -> "scan_${entry.engine}_${entry.sourceName}_$idx" }
+                                        ) { _, entry ->
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = TvColors.Surface,
+                                                border = BorderStroke(1.dp, TvColors.SubtleBorder),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                        modifier = Modifier.weight(1f)
+                                                    ) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(4.dp))
+                                                                .background(engineBadgeColor(entry.engine))
+                                                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = entry.engine.badge,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = Color.Black,
+                                                                fontWeight = FontWeight.Bold
+                                                            )
+                                                        }
+                                                        Text(
+                                                            text = entry.sourceName,
+                                                            style = MaterialTheme.typography.titleSmall,
+                                                            color = Color.White,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = entry.note.ifBlank { "0 links" },
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = if (entry.foundCount > 0) TvColors.MatchGreen else TvColors.TextSecondary
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             } else {
                                 LazyColumn(

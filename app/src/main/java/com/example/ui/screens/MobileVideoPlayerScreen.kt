@@ -829,95 +829,8 @@ fun MobileVideoPlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Buffering / Live Progressive Resolving / Empty State Overlay
-        if (currentStream == null && session.isResolvingMore) {
-            Surface(
-                color = Color.Black.copy(alpha = 0.80f),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, NetflixRed.copy(alpha = 0.6f)),
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .testTag("player_resolving_overlay")
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp)
-                ) {
-                    CircularProgressIndicator(
-                        color = NetflixRed,
-                        strokeWidth = 3.dp,
-                        modifier = Modifier.size(40.dp)
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = session.resolutionStatus.ifBlank { "Resolving Hindi & Dubbed streams…" },
-                        style = MaterialTheme.typography.titleSmall,
-                        color = Color.White,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (session.totalSources > 0) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Sources checked: ${session.completedSources}/${session.totalSources}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = NetflixTextSecondary
-                        )
-                    }
-                }
-            }
-        } else if (currentStream == null && !session.isResolvingMore) {
-            Surface(
-                color = NetflixSurface.copy(alpha = 0.95f),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, NetflixRed.copy(alpha = 0.65f)),
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(horizontal = 32.dp)
-                    .testTag("player_no_streams_card")
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp)
-                ) {
-                    Text(
-                        text = "No Playable Stream Found",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = session.resolutionError
-                            ?: "No matching working source was found. Verify your Gist URL or individual Stalker/Xtream/Stremio sources.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = NetflixTextSecondary
-                    )
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(
-                            onClick = {
-                                failedStreamIds = emptySet()
-                                recoveryAttempt = 0
-                                streamOverride = null
-                                onRetry()
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = NetflixRed),
-                            modifier = Modifier.testTag("player_retry_button")
-                        ) {
-                            Text("Retry", color = Color.White)
-                        }
-                        OutlinedButton(
-                            onClick = onOpenSettings,
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.5f)),
-                            modifier = Modifier.testTag("player_open_settings_button")
-                        ) {
-                            Text("Sources & Settings", color = Color.White)
-                        }
-                    }
-                }
-            }
-        } else if (isBuffering) {
+        // Buffering spinner only when an active stream is buffering (empty/resolving overlays render above controls so buttons are never blocked)
+        if (currentStream != null && isBuffering) {
             CircularProgressIndicator(
                 color = NetflixRed,
                 strokeWidth = 3.dp,
@@ -993,9 +906,9 @@ fun MobileVideoPlayerScreen(
             }
         }
 
-        // Full Interactive Controls Overlay
+        // Full Interactive Controls Overlay (Top bar stays accessible even when resolving or 0 sources found)
         AnimatedVisibility(
-            visible = controlsVisible && !isLocked,
+            visible = (controlsVisible || currentStream == null) && !isLocked,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -1003,7 +916,7 @@ fun MobileVideoPlayerScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.42f))
+                    .background(Color.Black.copy(alpha = if (currentStream == null) 0.55f else 0.42f))
             ) {
                 // TOP BAR: Back, Title, HW/SW Badge, Resolution Badge, Sources (N)
                 Row(
@@ -1108,167 +1021,280 @@ fun MobileVideoPlayerScreen(
                     }
                 }
 
-                // CENTER CONTROLS: -10s | Play/Pause | +10s
-                Row(
-                    modifier = Modifier.align(Alignment.Center),
-                    horizontalArrangement = Arrangement.spacedBy(38.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(
-                        onClick = { performDebouncedRelativeSeek(-10_000L) },
-                        modifier = Modifier
-                            .size(56.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.45f))
-                            .testTag("player_rewind_10_button")
+                // CENTER CONTROLS: -10s | Play/Pause | +10s (only when a stream is loaded so it never overlaps No-Source card)
+                if (currentStream != null) {
+                    Row(
+                        modifier = Modifier.align(Alignment.Center),
+                        horizontalArrangement = Arrangement.spacedBy(38.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Replay10,
-                            contentDescription = "Rewind 10 seconds",
-                            tint = Color.White,
-                            modifier = Modifier.size(34.dp)
-                        )
-                    }
+                        IconButton(
+                            onClick = { performDebouncedRelativeSeek(-10_000L) },
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.45f))
+                                .testTag("player_rewind_10_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Replay10,
+                                contentDescription = "Rewind 10 seconds",
+                                tint = Color.White,
+                                modifier = Modifier.size(34.dp)
+                            )
+                        }
 
-                    IconButton(
-                        onClick = {
-                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                        },
-                        modifier = Modifier
-                            .size(68.dp)
-                            .clip(CircleShape)
-                            .background(NetflixRed.copy(alpha = 0.92f))
-                            .testTag("player_play_pause_button")
-                    ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause" else "Play",
-                            tint = Color.White,
-                            modifier = Modifier.size(40.dp)
-                        )
-                    }
+                        IconButton(
+                            onClick = {
+                                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                            },
+                            modifier = Modifier
+                                .size(68.dp)
+                                .clip(CircleShape)
+                                .background(NetflixRed.copy(alpha = 0.9f))
+                                .testTag("player_play_pause_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (isPlaying) "Pause" else "Play",
+                                tint = Color.White,
+                                modifier = Modifier.size(40.dp)
+                            )
+                        }
 
-                    IconButton(
-                        onClick = { performDebouncedRelativeSeek(10_000L) },
-                        modifier = Modifier
-                            .size(56.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.45f))
-                            .testTag("player_forward_10_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Forward10,
-                            contentDescription = "Forward 10 seconds",
-                            tint = Color.White,
-                            modifier = Modifier.size(34.dp)
-                        )
+                        IconButton(
+                            onClick = { performDebouncedRelativeSeek(10_000L) },
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.45f))
+                                .testTag("player_forward_10_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Forward10,
+                                contentDescription = "Forward 10 seconds",
+                                tint = Color.White,
+                                modifier = Modifier.size(34.dp)
+                            )
+                        }
                     }
                 }
 
-                // BOTTOM CONTROLS: Seek bar + Lock + Aspect + Audio + CC + Next Episode
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.9f))
+                // BOTTOM CONTROLS: Seek bar + Lock + Aspect + Audio + CC + Next Episode (only when a stream is active)
+                if (currentStream != null) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.9f))
+                                )
                             )
-                        )
-                        .padding(horizontal = 16.dp, vertical = 10.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
                     ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = formatTimeMs(currentPositionMs),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White
+                            )
+                            Slider(
+                                value = seekSliderValue,
+                                onValueChange = { fraction ->
+                                    isSeeking = true
+                                    seekSliderValue = fraction
+                                    currentPositionMs = (fraction * durationMs).toLong()
+                                },
+                                onValueChangeFinished = {
+                                    performDirectSeek((seekSliderValue * durationMs).toLong())
+                                    isSeeking = false
+                                },
+                                colors = SliderDefaults.colors(
+                                    thumbColor = NetflixRed,
+                                    activeTrackColor = NetflixRed,
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.3f)
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 10.dp)
+                                    .testTag("player_seek_slider")
+                            )
+                            Text(
+                                text = formatTimeMs(durationMs),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = NetflixTextSecondary
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PlayerBottomAction(
+                                icon = Icons.Default.LockOpen,
+                                label = "Lock",
+                                onClick = {
+                                    isLocked = true
+                                    controlsVisible = false
+                                    showUnlockHint = true
+                                },
+                                modifier = Modifier.testTag("player_lock_button")
+                            )
+                            PlayerBottomAction(
+                                icon = Icons.Default.AspectRatio,
+                                label = aspectMode.label,
+                                onClick = {
+                                    val modes = AspectMode.entries
+                                    aspectMode = modes[(aspectMode.ordinal + 1) % modes.size]
+                                    statusToast = "Aspect Ratio: ${aspectMode.label}"
+                                },
+                                modifier = Modifier.testTag("player_aspect_button")
+                            )
+                            PlayerBottomAction(
+                                icon = Icons.Default.Tune,
+                                label = decoderMode.shortLabel,
+                                accent = if (decoderBadge == "HW") NetflixMatchGreen else NetflixGold,
+                                onClick = { showDecoderDialog = true },
+                                modifier = Modifier.testTag("player_decoder_button")
+                            )
+                            PlayerBottomAction(
+                                icon = Icons.Default.Audiotrack,
+                                label = "Audio",
+                                onClick = { showAudioDialog = true },
+                                modifier = Modifier.testTag("player_audio_button")
+                            )
+                            PlayerBottomAction(
+                                icon = Icons.Default.ClosedCaption,
+                                label = "Subtitles",
+                                onClick = { showSubtitleDialog = true },
+                                modifier = Modifier.testTag("player_subtitle_button")
+                            )
+                            if (session.nextEpisode != null) {
+                                PlayerBottomAction(
+                                    icon = Icons.Default.SkipNext,
+                                    label = "Next Ep",
+                                    accent = NetflixRed,
+                                    onClick = {
+                                        onSaveProgress(exoPlayer.currentPosition, exoPlayer.duration.coerceAtLeast(0L))
+                                        onNextEpisode()
+                                    },
+                                    modifier = Modifier.testTag("player_next_episode_button")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Live Progressive Resolving / No-Source Card (rendered cleanly ABOVE controls overlay so buttons are never blocked)
+        if (currentStream == null && session.isResolvingMore && !showStreamsDrawer) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.86f),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, NetflixRed.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 28.dp)
+                    .testTag("player_resolving_overlay")
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = NetflixRed,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(40.dp)
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = session.resolutionStatus.ifBlank { "Resolving Hindi & Dubbed streams…" },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color.White,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (session.totalSources > 0) {
+                        Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = formatTimeMs(currentPositionMs),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White
-                        )
-                        Slider(
-                            value = seekSliderValue,
-                            onValueChange = { fraction ->
-                                isSeeking = true
-                                seekSliderValue = fraction
-                                currentPositionMs = (fraction * durationMs).toLong()
-                            },
-                            onValueChangeFinished = {
-                                performDirectSeek((seekSliderValue * durationMs).toLong())
-                                isSeeking = false
-                            },
-                            colors = SliderDefaults.colors(
-                                thumbColor = NetflixRed,
-                                activeTrackColor = NetflixRed,
-                                inactiveTrackColor = Color.White.copy(alpha = 0.3f)
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = 10.dp)
-                                .testTag("player_seek_slider")
-                        )
-                        Text(
-                            text = formatTimeMs(durationMs),
-                            style = MaterialTheme.typography.labelMedium,
+                            text = "Sources checked: ${session.completedSources}/${session.totalSources}",
+                            style = MaterialTheme.typography.labelSmall,
                             color = NetflixTextSecondary
                         )
                     }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        PlayerBottomAction(
-                            icon = Icons.Default.LockOpen,
-                            label = "Lock",
+                }
+            }
+        } else if (currentStream == null && !session.isResolvingMore && !showStreamsDrawer) {
+            Surface(
+                color = NetflixSurface.copy(alpha = 0.96f),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, NetflixRed.copy(alpha = 0.65f)),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 28.dp)
+                    .testTag("player_no_streams_card")
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 22.dp, vertical = 18.dp)
+                ) {
+                    Text(
+                        text = "No Playable Stream Found",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = session.resolutionError
+                            ?: "No matching working source was found. Tap Sources to inspect checked servers or open Settings.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NetflixTextSecondary
+                    )
+                    if (session.checkedSources.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Checked ${session.checkedSources.size} source(s): " +
+                                session.checkedSources.take(3).joinToString(" • ") { "${it.engine.badge}: ${it.sourceName}" },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NetflixGold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
                             onClick = {
-                                isLocked = true
-                                controlsVisible = false
-                                showUnlockHint = true
+                                failedStreamIds = emptySet()
+                                recoveryAttempt = 0
+                                streamOverride = null
+                                onRetry()
                             },
-                            modifier = Modifier.testTag("player_lock_button")
-                        )
-                        PlayerBottomAction(
-                            icon = Icons.Default.AspectRatio,
-                            label = aspectMode.label,
-                            onClick = {
-                                val modes = AspectMode.entries
-                                aspectMode = modes[(aspectMode.ordinal + 1) % modes.size]
-                                statusToast = "Aspect Ratio: ${aspectMode.label}"
-                            },
-                            modifier = Modifier.testTag("player_aspect_button")
-                        )
-                        PlayerBottomAction(
-                            icon = Icons.Default.Tune,
-                            label = decoderMode.shortLabel,
-                            accent = if (decoderBadge == "HW") NetflixMatchGreen else NetflixGold,
-                            onClick = { showDecoderDialog = true },
-                            modifier = Modifier.testTag("player_decoder_button")
-                        )
-                        PlayerBottomAction(
-                            icon = Icons.Default.Audiotrack,
-                            label = "Audio",
-                            onClick = { showAudioDialog = true },
-                            modifier = Modifier.testTag("player_audio_button")
-                        )
-                        PlayerBottomAction(
-                            icon = Icons.Default.ClosedCaption,
-                            label = "Subtitles",
-                            onClick = { showSubtitleDialog = true },
-                            modifier = Modifier.testTag("player_subtitle_button")
-                        )
-                        if (session.nextEpisode != null) {
-                            PlayerBottomAction(
-                                icon = Icons.Default.SkipNext,
-                                label = "Next Ep",
-                                accent = NetflixRed,
-                                onClick = {
-                                    onSaveProgress(exoPlayer.currentPosition, exoPlayer.duration.coerceAtLeast(0L))
-                                    onNextEpisode()
-                                },
-                                modifier = Modifier.testTag("player_next_episode_button")
-                            )
+                            colors = ButtonDefaults.buttonColors(containerColor = NetflixRed),
+                            modifier = Modifier.testTag("player_retry_button")
+                        ) {
+                            Text("Retry", color = Color.White)
+                        }
+                        OutlinedButton(
+                            onClick = { showStreamsDrawer = true },
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.5f)),
+                            modifier = Modifier.testTag("player_open_sources_from_empty")
+                        ) {
+                            Text("Sources (${session.streams.size})", color = Color.White)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenSettings,
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.5f)),
+                            modifier = Modifier.testTag("player_open_settings_button")
+                        ) {
+                            Text("Settings", color = Color.White)
                         }
                     }
                 }
@@ -1287,6 +1313,14 @@ fun MobileVideoPlayerScreen(
                 activeStreamUrl = currentStream?.url,
                 isResolvingMore = session.isResolvingMore,
                 resolutionStatus = session.resolutionStatus,
+                checkedSources = session.checkedSources,
+                onRetryScan = {
+                    showStreamsDrawer = false
+                    failedStreamIds = emptySet()
+                    recoveryAttempt = 0
+                    streamOverride = null
+                    onRetry()
+                },
                 onSelectStream = { selectedStream ->
                     recoveryJob?.cancel()
                     isRecovering = false

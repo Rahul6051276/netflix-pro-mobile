@@ -27,6 +27,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -48,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.media3.common.TrackGroup
 import com.example.data.model.ResolvedStream
 import com.example.data.model.SourceEngine
+import com.example.data.model.SourceScanEntry
 import com.example.ui.theme.NetflixBackground
 import com.example.ui.theme.NetflixBlue
 import com.example.ui.theme.NetflixDivider
@@ -148,6 +151,8 @@ fun AvailableStreamsDrawer(
     activeStreamUrl: String?,
     isResolvingMore: Boolean,
     resolutionStatus: String,
+    checkedSources: List<SourceScanEntry> = emptyList(),
+    onRetryScan: (() -> Unit)? = null,
     onSelectStream: (ResolvedStream) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
@@ -189,7 +194,7 @@ fun AvailableStreamsDrawer(
                             text = if (isResolvingMore) {
                                 resolutionStatus.ifBlank { "Scanning more sources…" }
                             } else {
-                                "${streams.size} source(s) resolved"
+                                "${streams.size} source(s) resolved • ${checkedSources.size} checked"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = if (isResolvingMore) NetflixMatchGreen else NetflixTextSecondary,
@@ -207,32 +212,125 @@ fun AvailableStreamsDrawer(
             }
 
             if (streams.isEmpty()) {
-                Box(
-                    contentAlignment = Alignment.Center,
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .padding(24.dp)
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        if (isResolvingMore) {
-                            CircularProgressIndicator(
-                                color = NetflixRed,
-                                strokeWidth = 2.5.dp,
-                                modifier = Modifier.size(28.dp)
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
+                    item(key = "empty_streams_header") {
+                        Surface(
+                            color = NetflixSurface,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, NetflixDivider),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(14.dp)
+                            ) {
+                                if (isResolvingMore) {
+                                    CircularProgressIndicator(
+                                        color = NetflixRed,
+                                        strokeWidth = 2.5.dp,
+                                        modifier = Modifier.size(26.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Text(
+                                        text = resolutionStatus.ifBlank { "Searching Stalker, Xtream & Stremio…" },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = NetflixTextSecondary
+                                    )
+                                } else {
+                                    Text(
+                                        text = "No streams found for this title across active sources.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = NetflixTextPrimary
+                                    )
+                                    if (onRetryScan != null) {
+                                        Spacer(modifier = Modifier.height(10.dp))
+                                        Button(
+                                            onClick = onRetryScan,
+                                            colors = ButtonDefaults.buttonColors(containerColor = NetflixRed),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("drawer_retry_scan_button")
+                                        ) {
+                                            Text("Retry Scan", color = Color.White)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (checkedSources.isNotEmpty()) {
+                        item(key = "checked_sources_title") {
                             Text(
-                                text = resolutionStatus.ifBlank { "Searching Stalker, Xtream & Stremio…" },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = NetflixTextSecondary
+                                text = "CHECKED SERVERS (${checkedSources.size})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NetflixTextSecondary,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
                             )
-                        } else {
-                            Text(
-                                text = "No streams found for this title across active sources.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = NetflixTextSecondary
-                            )
+                        }
+                        itemsIndexed(
+                            checkedSources,
+                            key = { idx, entry -> "checked_${entry.engine}_${entry.sourceName}_$idx" }
+                        ) { _, entry ->
+                            val engineColor = when (entry.engine) {
+                                SourceEngine.STALKER -> NetflixPurple
+                                SourceEngine.XTREAM -> NetflixBlue
+                                SourceEngine.STREMIO -> NetflixMatchGreen
+                                SourceEngine.CLOUD -> NetflixGold
+                            }
+                            Surface(
+                                color = NetflixSurface,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, NetflixDivider),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 9.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(engineColor.copy(alpha = 0.22f))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = entry.engine.badge,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = engineColor,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                        Text(
+                                            text = entry.sourceName,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = NetflixTextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = if (entry.foundCount > 0) "${entry.foundCount} link(s)" else "0 links",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (entry.foundCount > 0) NetflixMatchGreen else NetflixTextSecondary
+                                    )
+                                }
+                            }
                         }
                     }
                 }

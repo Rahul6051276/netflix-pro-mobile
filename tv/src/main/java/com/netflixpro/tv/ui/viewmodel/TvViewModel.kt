@@ -495,6 +495,13 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
             var effectiveSeasonEpisodes = seasonEpisodes
             var effectiveImdb = imdbIdOverride
 
+            if (item.mediaType == MediaType.MOVIE && effectiveImdb.isNullOrBlank() && item.tmdbId != null && item.tmdbId > 0) {
+                val quickDetails = kotlinx.coroutines.withTimeoutOrNull(3_500L) {
+                    runCatching { repository.fetchDetails(item) }.getOrNull()
+                }
+                effectiveImdb = quickDetails?.imdbId ?: effectiveImdb
+            }
+
             if (item.mediaType == MediaType.SERIES && effectiveEpisode == null) {
                 val cachedDetails = _uiState.value.selectedDetails?.takeIf { it.item.id == item.id }
                 val details = cachedDetails ?: runCatching { repository.fetchDetails(item) }.getOrNull()
@@ -572,8 +579,19 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
                         merged.indexOfFirst { it.url == currentActiveUrl }.takeIf { it >= 0 } ?: 0
                     } else 0
 
+                    val updatedChecked = if (event.scanEntry != null) {
+                        current.checkedSources + event.scanEntry
+                    } else {
+                        current.checkedSources
+                    }
+
                     val errorMsg = if (event.isFinished && merged.isEmpty()) {
-                        "No playable stream matched '${item.title}'. Check active Xtream/Stalker/Stremio sources in Settings."
+                        val scannedCount = updatedChecked.size.coerceAtLeast(event.totalSources)
+                        if (scannedCount > 0) {
+                            "No playable stream matched '${item.title}' across $scannedCount checked source(s). Open Sources to see scan details."
+                        } else {
+                            "No active sources configured. Check Xtream, Stalker, or Stremio in Settings."
+                        }
                     } else null
 
                     state.copy(
@@ -584,7 +602,8 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
                             resolutionStatus = event.statusMessage.ifBlank { current.resolutionStatus },
                             completedSources = event.completedSources,
                             totalSources = event.totalSources,
-                            resolutionError = errorMsg
+                            resolutionError = errorMsg,
+                            checkedSources = updatedChecked
                         )
                     )
                 }

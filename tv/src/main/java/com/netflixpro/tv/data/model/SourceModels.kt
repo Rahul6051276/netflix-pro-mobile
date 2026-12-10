@@ -80,6 +80,13 @@ data class ResolvedStream(
         get() = url.startsWith("stalker://lazy/")
 }
 
+data class SourceScanEntry(
+    val sourceName: String,
+    val engine: SourceEngine,
+    val foundCount: Int,
+    val note: String = ""
+)
+
 data class PlaybackSession(
     val sessionId: String = java.util.UUID.randomUUID().toString(),
     val mediaItem: MediaItem,
@@ -95,7 +102,8 @@ data class PlaybackSession(
     val completedSources: Int = 0,
     val totalSources: Int = 0,
     val resolutionError: String? = null,
-    val isLiveStream: Boolean = false
+    val isLiveStream: Boolean = false,
+    val checkedSources: List<SourceScanEntry> = emptyList()
 ) {
     val displayTitle: String
         get() = if (seasonNumber != null && episodeNumber != null) {
