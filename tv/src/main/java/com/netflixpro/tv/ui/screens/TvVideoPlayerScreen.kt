@@ -102,6 +102,7 @@ import com.netflixpro.tv.data.model.ResolvedStream
 import com.netflixpro.tv.data.model.SourceEngine
 import com.netflixpro.tv.data.remote.NetworkClients
 import com.netflixpro.tv.data.remote.RedirectCachingDataSource
+import com.netflixpro.tv.data.remote.StremioClient
 import com.netflixpro.tv.player.AdaptiveMediaCodecSelector
 import com.netflixpro.tv.ui.components.TvActionButton
 import com.netflixpro.tv.ui.components.TvFilterChip
@@ -722,8 +723,13 @@ fun TvVideoPlayerScreen(
             baseStream
         }
 
+        val defaultUa = if (stream.engine == SourceEngine.STREMIO) {
+            StremioClient.BROWSER_USER_AGENT
+        } else {
+            "Lavf/58.76.100"
+        }
         val mergedHeaders = buildMap {
-            put("User-Agent", "Lavf/58.76.100")
+            put("User-Agent", defaultUa)
             putAll(stream.headers)
         }
         dataSourceFactory.setDefaultRequestProperties(mergedHeaders)

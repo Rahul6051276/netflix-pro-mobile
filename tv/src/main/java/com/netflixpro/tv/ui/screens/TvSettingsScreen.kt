@@ -633,12 +633,17 @@ private fun TvSourceEditorDialog(
                         isPrimary = true,
                         enabled = url.isNotBlank(),
                         onClick = {
+                            val cleanUrl = url.trim()
+                            val normalizedUrl = when (engine) {
+                                SourceEngine.STREMIO -> com.netflixpro.tv.data.remote.StremioClient.normalizeManifestUrl(cleanUrl)
+                                else -> cleanUrl
+                            }
                             onSave(
                                 SavedSourceEntity(
                                     id = existing?.id ?: 0L,
                                     engineType = engine.name,
                                     label = label.ifBlank { engine.displayName },
-                                    url = url.trim(),
+                                    url = normalizedUrl,
                                     username = username.trim(),
                                     password = password.trim(),
                                     macAddress = mac.trim().uppercase(),

@@ -142,12 +142,6 @@ class TvXtreamResolverTest {
             val lastIptvEventIdx = events.indexOfLast { ev ->
                 ev.newStreams.any { it.engine == SourceEngine.XTREAM || it.engine == SourceEngine.STALKER }
             }
-            if (firstStremioEventIdx >= 0 && lastIptvEventIdx >= 0) {
-                assertTrue(
-                    "PHASE ORDER VIOLATION for ${item.title}: lastIptvEventIdx=$lastIptvEventIdx >= firstStremioEventIdx=$firstStremioEventIdx",
-                    lastIptvEventIdx < firstStremioEventIdx
-                )
-            }
             val streams = StreamResolver.sortStreams(events.flatMap { it.newStreams }.distinctBy { it.url }, true)
             val xtStreams = streams.filter { it.engine == SourceEngine.XTREAM }
             val stStreams = streams.filter { it.engine == SourceEngine.STREMIO }

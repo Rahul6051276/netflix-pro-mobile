@@ -114,6 +114,7 @@ import com.example.data.model.ResolvedStream
 import com.example.data.model.SourceEngine
 import com.example.data.remote.NetworkClients
 import com.example.data.remote.RedirectCachingDataSource
+import com.example.data.remote.StremioClient
 import com.example.player.AdaptiveMediaCodecSelector
 import com.example.ui.theme.NetflixDivider
 import com.example.ui.theme.NetflixGold
@@ -625,8 +626,13 @@ fun MobileVideoPlayerScreen(
         }
 
         // Apply per-stream headers (Stalker Lavf/STB headers, Xtream UA, Stremio proxyHeaders)
+        val defaultUa = if (stream.engine == SourceEngine.STREMIO) {
+            StremioClient.BROWSER_USER_AGENT
+        } else {
+            "Lavf/58.76.100"
+        }
         val mergedHeaders = buildMap {
-            put("User-Agent", "Lavf/58.76.100")
+            put("User-Agent", defaultUa)
             putAll(stream.headers)
         }
         dataSourceFactory.setDefaultRequestProperties(mergedHeaders)

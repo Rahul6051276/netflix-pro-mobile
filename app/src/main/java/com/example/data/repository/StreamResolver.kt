@@ -25,7 +25,9 @@ import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Protocol
 import okhttp3.Request
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 data class ProgressiveStreamEvent(
@@ -39,17 +41,20 @@ data class ProgressiveStreamEvent(
 
 /**
  * Parallel / Progressive Multi-Source Stream Resolver.
- * Prioritizes active Xtream IPTV accounts first (with full VOD/Series streaming scan + get_vod_info /
- * get_series_info verification without tripping single-connection IPTV limits), keeps Stalker Portals
- * running independently in parallel with bounded timeouts so they never block Xtream, and filters
- * Stremio streams strictly against donate/info/HTML/mismatched items.
+ * Starts Xtream IPTV & Stalker Portals first with a brief head-start, then launches Stremio
+ * Addons concurrently (never waiting 28s behind a slow IPTV server) with HTTP/1.1 resilience
+ * and safe probe validation.
  */
 class StreamResolver(
     private val xtreamClient: XtreamClient,
     private val stalkerClient: StalkerClient,
     private val stremioClient: StremioClient
 ) {
-    private val probeClient = NetworkClients.withTimeouts(connectSeconds = 3, readSeconds = 3)
+    private val probeClient = NetworkClients.sharedHttpClient.newBuilder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .build()
 
     fun resolveStreamsProgressively(
         mediaItem: MediaItem,
@@ -61,7 +66,8 @@ class StreamResolver(
     ): Flow<ProgressiveStreamEvent> = channelFlow {
         val seasonNum = episode?.seasonNumber
         val episodeNum = episode?.episodeNumber
-        val effectiveImdb = imdbId?.takeIf { it.startsWith("tt") } ?: mediaItem.imdbId
+        val effectiveImdb = imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }?.lowercase()
+            ?: mediaItem.imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }?.lowercase()
         val origLang = mediaItem.originalLanguage
 
         val xtreamAccounts = buildList {
@@ -124,17 +130,25 @@ class StreamResolver(
 
         val stremioAddons = buildList {
             savedSources.filter { it.isEnabled && it.engine == SourceEngine.STREMIO }.forEach { s ->
-                add(
-                    StremioAddonConfig(
-                        id = "saved_stremio_${s.id}",
-                        name = s.label.ifBlank { "Stremio Addon" },
-                        manifestUrl = s.url.trim(),
-                        fromGist = false,
-                        enabled = true
+                val normalizedManifest = StremioClient.normalizeManifestUrl(s.url)
+                if (normalizedManifest.isNotBlank()) {
+                    add(
+                        StremioAddonConfig(
+                            id = "saved_stremio_${s.id}",
+                            name = s.label.ifBlank { "Stremio Addon" },
+                            manifestUrl = normalizedManifest,
+                            fromGist = false,
+                            enabled = true
+                        )
                     )
-                )
+                }
             }
-            gistBundle?.stremioAddons?.filter { it.enabled }?.let { addAll(it) }
+            gistBundle?.stremioAddons?.filter { it.enabled }?.forEach { g ->
+                val normalizedManifest = StremioClient.normalizeManifestUrl(g.manifestUrl)
+                if (normalizedManifest.isNotBlank()) {
+                    add(g.copy(manifestUrl = normalizedManifest))
+                }
+            }
         }.distinctBy { it.manifestUrl.lowercase().trimEnd('/') }.take(8)
 
         val directUrl = episode?.directStreamUrl ?: mediaItem.directStreamUrl
@@ -146,12 +160,11 @@ class StreamResolver(
         val hasDirectSource = !directUrl.isNullOrBlank() || hasDirectStalkerCmd
         val stremioEligible = !effectiveImdb.isNullOrBlank() || (mediaItem.tmdbId != null && mediaItem.tmdbId > 0)
 
-        val totalTasks = (if (hasDirectSource) 1 else 0) +
-            xtreamAccounts.size +
-            stalkerPortals.size +
-            (if (stremioEligible) stremioAddons.size else 0)
+        val iptvTaskCount = (if (hasDirectSource) 1 else 0) + xtreamAccounts.size + stalkerPortals.size
+        val stremioTaskCount = if (stremioEligible) stremioAddons.size else 0
+        val totalTasks = iptvTaskCount + stremioTaskCount
 
-        if (totalTasks == 0) {
+        if (totalTasks == 0 && stremioAddons.isEmpty()) {
             send(
                 ProgressiveStreamEvent(
                     completedSources = 0,
@@ -163,7 +176,37 @@ class StreamResolver(
             return@channelFlow
         }
 
+        if (totalTasks == 0 && stremioAddons.isNotEmpty() && !stremioEligible) {
+            stremioAddons.forEachIndexed { idx, addon ->
+                send(
+                    ProgressiveStreamEvent(
+                        completedSources = idx + 1,
+                        totalSources = stremioAddons.size,
+                        statusMessage = "Skipped ${addon.name}: missing IMDb/TMDB ID for '${mediaItem.title}'",
+                        scanEntry = SourceScanEntry(
+                            sourceName = addon.name,
+                            engine = SourceEngine.STREMIO,
+                            foundCount = 0,
+                            note = "Skipped: no IMDb or TMDB ID available for this title"
+                        )
+                    )
+                )
+            }
+            send(
+                ProgressiveStreamEvent(
+                    completedSources = stremioAddons.size,
+                    totalSources = stremioAddons.size,
+                    statusMessage = "No IMDb/TMDB ID available to query Stremio addons.",
+                    isFinished = true
+                )
+            )
+            return@channelFlow
+        }
+
         val completedCounter = AtomicInteger(0)
+        val iptvFoundCounter = AtomicInteger(0)
+        val stremioFoundCounter = AtomicInteger(0)
+
         send(
             ProgressiveStreamEvent(
                 completedSources = 0,
@@ -175,7 +218,8 @@ class StreamResolver(
         suspend fun verifyAndEmit(
             sourceLabel: String,
             engine: SourceEngine,
-            rawStreams: List<ResolvedStream>
+            rawStreams: List<ResolvedStream>,
+            diagnosticNote: String? = null
         ) {
             val verified = if (rawStreams.isEmpty()) {
                 emptyList()
@@ -186,7 +230,8 @@ class StreamResolver(
                     // Range probe sockets that consume single-use Stalker play_tokens or trip max_connections = 1.
                     SourceEngine.XTREAM, SourceEngine.STALKER -> uniqueSorted
 
-                    // Stremio streams: probe top candidates and DROP dead/HTML/donate/error endpoints
+                    // Stremio streams: probe top candidates only to drop definitive HTML/404/410 dead links;
+                    // preserve 401/403 CDN links so ExoPlayer can play them with full headers.
                     SourceEngine.STREMIO -> {
                         val head = uniqueSorted.take(3)
                         val tail = uniqueSorted.drop(3)
@@ -199,14 +244,13 @@ class StreamResolver(
                         }.awaitAll().mapNotNull { (stream, outcome) ->
                             when (outcome) {
                                 ProbeOutcome.PLAYABLE -> stream.copy(isVerifiedReachable = true)
-                                ProbeOutcome.REJECTED -> null // Drop HTML error/donate pages & 404/403/410
+                                ProbeOutcome.REJECTED -> null
                                 ProbeOutcome.UNKNOWN -> stream
                             }
                         }
                         sortStreams(probedHead + tail, preferHindi)
                     }
 
-                    // Stalker & Cloud direct links: lightweight top-1 probe
                     else -> {
                         val head = uniqueSorted.take(1)
                         val tail = uniqueSorted.drop(1)
@@ -222,17 +266,28 @@ class StreamResolver(
                 }
             }
 
+            if (engine == SourceEngine.XTREAM || engine == SourceEngine.STALKER || engine == SourceEngine.CLOUD) {
+                iptvFoundCounter.addAndGet(verified.size)
+            } else if (engine == SourceEngine.STREMIO) {
+                stremioFoundCounter.addAndGet(verified.size)
+            }
+
             val done = completedCounter.incrementAndGet()
             val msg = if (verified.isNotEmpty()) {
                 "Found ${verified.size} ${engine.badge} link(s) on $sourceLabel ($done/$totalTasks)"
             } else {
                 "Checked ${engine.badge} $sourceLabel ($done/$totalTasks)…"
             }
+            val finalNote = when {
+                verified.isNotEmpty() -> "${verified.size} link(s) found"
+                !diagnosticNote.isNullOrBlank() -> diagnosticNote
+                else -> "No matching title on this server"
+            }
             val entry = SourceScanEntry(
                 sourceName = sourceLabel,
                 engine = engine,
                 foundCount = verified.size,
-                note = if (verified.isNotEmpty()) "${verified.size} link(s) found" else "No matching title on this server"
+                note = finalNote
             )
             send(
                 ProgressiveStreamEvent(
@@ -245,11 +300,11 @@ class StreamResolver(
             )
         }
 
-        val jobs = mutableListOf<kotlinx.coroutines.Job>()
+        val iptvJobs = mutableListOf<kotlinx.coroutines.Job>()
 
         // 1. Direct stream if the selected item/episode already carries one
         if (!directUrl.isNullOrBlank()) {
-            jobs.add(launch {
+            iptvJobs.add(launch {
                 val engine = when (mediaItem.sourceTag.uppercase()) {
                     "XTREAM" -> SourceEngine.XTREAM
                     "STALKER" -> SourceEngine.STALKER
@@ -271,7 +326,7 @@ class StreamResolver(
                 verifyAndEmit("Direct Source", engine, listOf(direct))
             })
         } else if (hasDirectStalkerCmd) {
-            jobs.add(launch {
+            iptvJobs.add(launch {
                 val resolved = withTimeoutOrNull(9000L) {
                     val directPortal = StalkerPortalConfig(
                         id = mediaItem.directSourceId ?: "direct_stalker",
@@ -294,9 +349,9 @@ class StreamResolver(
             })
         }
 
-        // 2. Parallel Xtream IPTV Servers FIRST (generous 28s timeout for large VOD/Series catalogs like livebox.pro)
+        // 2. Parallel Xtream IPTV Servers
         xtreamAccounts.forEach { account ->
-            jobs.add(launch {
+            iptvJobs.add(launch {
                 val found = withTimeoutOrNull(28_000L) {
                     if (mediaItem.mediaType == MediaType.SERIES && seasonNum != null && episodeNum != null) {
                         xtreamClient.resolveSeriesEpisodeStreams(
@@ -326,9 +381,9 @@ class StreamResolver(
             })
         }
 
-        // 3. Parallel Stalker Portals (MAC + Device ID) — generous 22s timeout for multi-page VOD & Series discovery
+        // 3. Parallel Stalker Portals
         stalkerPortals.forEach { portal ->
-            jobs.add(launch {
+            iptvJobs.add(launch {
                 val found = withTimeoutOrNull(22_000L) {
                     stalkerClient.resolveStreams(
                         portal = portal,
@@ -347,15 +402,19 @@ class StreamResolver(
             })
         }
 
-        // Phase 1: Complete IPTV (Direct + Xtream + Stalker) first, then run Stremio Phase 2
-        jobs.joinAll()
+        // Give IPTV a brief 3.5s head-start so fast Xtream answers first, WITHOUT blocking Stremio for 28s
+        if (iptvJobs.isNotEmpty()) {
+            withTimeoutOrNull(3_500L) {
+                iptvJobs.joinAll()
+            }
+        }
 
-        // 4. Parallel Stremio Addons (IMDb / TMDB) with strict donate/info/title mismatch filtering
-        if (stremioEligible && stremioAddons.isNotEmpty()) {
-            val stremioJobs = stremioAddons.map { addon ->
+        // 4. Parallel Stremio Addons (IMDb / TMDB)
+        val stremioJobs = if (stremioTaskCount > 0) {
+            stremioAddons.map { addon ->
                 launch {
-                    val found = withTimeoutOrNull(9_000L) {
-                        stremioClient.resolveStreams(
+                    val result = withTimeoutOrNull(22_000L) {
+                        stremioClient.resolveStreamsWithStatus(
                             addon = addon,
                             imdbId = effectiveImdb,
                             tmdbId = mediaItem.tmdbId,
@@ -368,18 +427,35 @@ class StreamResolver(
                             targetOriginalTitle = mediaItem.originalTitle,
                             targetYear = mediaItem.releaseYear
                         )
-                    }.orEmpty()
-                    verifyAndEmit(addon.name, SourceEngine.STREMIO, found)
+                    }
+                    verifyAndEmit(
+                        sourceLabel = addon.name,
+                        engine = SourceEngine.STREMIO,
+                        rawStreams = result?.streams.orEmpty(),
+                        diagnosticNote = result?.diagnosticNote ?: "Timed out after 22s"
+                    )
                 }
             }
-            stremioJobs.joinAll()
+        } else {
+            emptyList()
         }
 
+        iptvJobs.joinAll()
+        stremioJobs.joinAll()
+
+        val finalIptv = iptvFoundCounter.get()
+        val finalStremio = stremioFoundCounter.get()
+        val doneMsg = when {
+            finalIptv > 0 && finalStremio > 0 -> "Ready • $finalIptv IPTV + $finalStremio Stremio source(s)"
+            finalIptv > 0 -> "Ready • $finalIptv IPTV source(s)"
+            finalStremio > 0 -> "Ready • $finalStremio Stremio source(s)"
+            else -> "Completed scanning all $totalTasks source(s)"
+        }
         send(
             ProgressiveStreamEvent(
                 completedSources = totalTasks,
                 totalSources = totalTasks,
-                statusMessage = "Completed scanning all $totalTasks source(s)",
+                statusMessage = doneMsg,
                 isFinished = true
             )
         )
@@ -416,7 +492,11 @@ class StreamResolver(
             val reqBuilder = Request.Builder()
                 .url(stream.url)
                 .header("Range", "bytes=0-1024")
-                .header("User-Agent", stream.headers["User-Agent"] ?: "NetflixProPlayer/1.0")
+                .header(
+                    "User-Agent",
+                    stream.headers["User-Agent"]
+                        ?: "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                )
                 .get()
             stream.headers.forEach { (k, v) ->
                 if (!k.equals("User-Agent", ignoreCase = true)) {
@@ -427,10 +507,11 @@ class StreamResolver(
                 val code = resp.code
                 val contentType = resp.header("Content-Type").orEmpty().lowercase()
                 val isHtmlOrJson = (contentType.contains("text/html") || contentType.contains("application/json")) &&
-                    !stream.url.contains(".m3u8", true)
+                    !stream.url.contains(".m3u8", true) &&
+                    !stream.url.contains(".mpd", true)
                 when {
                     isHtmlOrJson -> ProbeOutcome.REJECTED
-                    code in setOf(401, 403, 404, 410, 451) -> ProbeOutcome.REJECTED
+                    code == 404 || code == 410 -> ProbeOutcome.REJECTED
                     code in 200..299 || code == 206 -> ProbeOutcome.PLAYABLE
                     else -> ProbeOutcome.UNKNOWN
                 }

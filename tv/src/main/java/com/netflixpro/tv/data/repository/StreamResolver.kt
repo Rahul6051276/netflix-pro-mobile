@@ -25,7 +25,9 @@ import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Protocol
 import okhttp3.Request
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 data class ProgressiveStreamEvent(
@@ -42,7 +44,11 @@ class StreamResolver(
     private val stalkerClient: StalkerClient,
     private val stremioClient: StremioClient
 ) {
-    private val probeClient = NetworkClients.withTimeouts(connectSeconds = 3, readSeconds = 3)
+    private val probeClient = NetworkClients.sharedHttpClient.newBuilder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .build()
 
     fun resolveStreamsProgressively(
         mediaItem: MediaItem,
@@ -54,7 +60,8 @@ class StreamResolver(
     ): Flow<ProgressiveStreamEvent> = channelFlow {
         val seasonNum = episode?.seasonNumber ?: if (mediaItem.mediaType == MediaType.SERIES) 1 else null
         val episodeNum = episode?.episodeNumber ?: if (mediaItem.mediaType == MediaType.SERIES) 1 else null
-        val effectiveImdb = imdbId?.takeIf { it.startsWith("tt") } ?: mediaItem.imdbId
+        val effectiveImdb = imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }?.lowercase()
+            ?: mediaItem.imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }?.lowercase()
         val origLang = mediaItem.originalLanguage
 
         val xtreamAccounts = buildList {
@@ -117,9 +124,17 @@ class StreamResolver(
 
         val stremioAddons = buildList {
             savedSources.filter { it.isEnabled && it.engine == SourceEngine.STREMIO }.forEach { s ->
-                add(StremioAddonConfig("saved_stremio_${s.id}", s.label.ifBlank { "Stremio Addon" }, s.url.trim()))
+                val normalizedManifest = StremioClient.normalizeManifestUrl(s.url)
+                if (normalizedManifest.isNotBlank()) {
+                    add(StremioAddonConfig("saved_stremio_${s.id}", s.label.ifBlank { "Stremio Addon" }, normalizedManifest))
+                }
             }
-            gistBundle?.stremioAddons?.filter { it.enabled }?.let { addAll(it) }
+            gistBundle?.stremioAddons?.filter { it.enabled }?.forEach { g ->
+                val normalizedManifest = StremioClient.normalizeManifestUrl(g.manifestUrl)
+                if (normalizedManifest.isNotBlank()) {
+                    add(g.copy(manifestUrl = normalizedManifest))
+                }
+            }
         }.distinctBy { it.manifestUrl.lowercase().trimEnd('/') }.take(8)
 
         val directUrl = episode?.directStreamUrl ?: mediaItem.directStreamUrl
@@ -135,12 +150,39 @@ class StreamResolver(
         val stremioTaskCount = if (stremioEligible) stremioAddons.size else 0
         val totalTasks = iptvTaskCount + stremioTaskCount
 
-        if (totalTasks == 0) {
+        if (totalTasks == 0 && stremioAddons.isEmpty()) {
             send(
                 ProgressiveStreamEvent(
                     completedSources = 0,
                     totalSources = 0,
                     statusMessage = "No active sources configured. Sync Gist or add Xtream/Stalker/Stremio in Settings.",
+                    isFinished = true
+                )
+            )
+            return@channelFlow
+        }
+
+        if (totalTasks == 0 && stremioAddons.isNotEmpty() && !stremioEligible) {
+            stremioAddons.forEachIndexed { idx, addon ->
+                send(
+                    ProgressiveStreamEvent(
+                        completedSources = idx + 1,
+                        totalSources = stremioAddons.size,
+                        statusMessage = "Skipped ${addon.name}: missing IMDb/TMDB ID for '${mediaItem.title}'",
+                        scanEntry = SourceScanEntry(
+                            sourceName = addon.name,
+                            engine = SourceEngine.STREMIO,
+                            foundCount = 0,
+                            note = "Skipped: no IMDb or TMDB ID available for this title"
+                        )
+                    )
+                )
+            }
+            send(
+                ProgressiveStreamEvent(
+                    completedSources = stremioAddons.size,
+                    totalSources = stremioAddons.size,
+                    statusMessage = "No IMDb/TMDB ID available to query Stremio addons.",
                     isFinished = true
                 )
             )
@@ -156,14 +198,19 @@ class StreamResolver(
                 completedSources = 0,
                 totalSources = totalTasks,
                 statusMessage = if (iptvTaskCount > 0) {
-                    "Phase 1/2: Scanning $iptvTaskCount IPTV source(s) (Xtream • Stalker) first…"
+                    "Phase 1/2: Scanning $iptvTaskCount IPTV source(s) (Xtream • Stalker)…"
                 } else {
                     "Scanning $stremioTaskCount Stremio addon(s)…"
                 }
             )
         )
 
-        suspend fun verifyAndEmit(sourceLabel: String, engine: SourceEngine, rawStreams: List<ResolvedStream>) {
+        suspend fun verifyAndEmit(
+            sourceLabel: String,
+            engine: SourceEngine,
+            rawStreams: List<ResolvedStream>,
+            diagnosticNote: String? = null
+        ) {
             val verified = if (rawStreams.isEmpty()) {
                 emptyList()
             } else {
@@ -214,19 +261,20 @@ class StreamResolver(
             } else {
                 "Checked ${engine.badge} $sourceLabel ($done/$totalTasks)…"
             }
+            val finalNote = when {
+                verified.isNotEmpty() -> "${verified.size} link(s) found"
+                !diagnosticNote.isNullOrBlank() -> diagnosticNote
+                else -> "No matching title on this server"
+            }
             val entry = SourceScanEntry(
                 sourceName = sourceLabel,
                 engine = engine,
                 foundCount = verified.size,
-                note = if (verified.isNotEmpty()) "${verified.size} link(s) found" else "No matching title on this server"
+                note = finalNote
             )
             send(ProgressiveStreamEvent(verified, done, totalTasks, msg, scanEntry = entry))
         }
 
-        // =========================================================================
-        // PHASE 1: IPTV FIRST (Direct + Xtream IPTV + Stalker Portal)
-        // Runs with 100% dedicated TV Wi-Fi bandwidth — ZERO Stremio interference!
-        // =========================================================================
         val iptvJobs = mutableListOf<kotlinx.coroutines.Job>()
 
         if (!directUrl.isNullOrBlank()) {
@@ -305,39 +353,49 @@ class StreamResolver(
             })
         }
 
-        // Wait until ALL IPTV sources complete before launching Stremio!
-        iptvJobs.joinAll()
+        // Brief 3.5s IPTV head-start so fast Xtream settles first without starving Stremio behind slow 45s IPTV scans
+        if (iptvJobs.isNotEmpty()) {
+            withTimeoutOrNull(3_500L) {
+                iptvJobs.joinAll()
+            }
+        }
 
-        // =========================================================================
-        // PHASE 2: STREMIO SECOND (Backup / Extra Streams AFTER IPTV finishes)
-        // =========================================================================
-        if (stremioTaskCount > 0) {
+        val stremioJobs = if (stremioTaskCount > 0) {
             val iptvCountNow = iptvFoundCounter.get()
             send(
                 ProgressiveStreamEvent(
                     completedSources = completedCounter.get(),
                     totalSources = totalTasks,
                     statusMessage = if (iptvCountNow > 0) {
-                        "$iptvCountNow IPTV link(s) ready • Phase 2/2: Loading Stremio backup…"
+                        "$iptvCountNow IPTV link(s) ready • Phase 2/2: Loading Stremio…"
                     } else {
                         "Phase 2/2: Scanning $stremioTaskCount Stremio addon(s)…"
                     }
                 )
             )
-            val stremioJobs = stremioAddons.map { addon ->
+            stremioAddons.map { addon ->
                 launch {
-                    val found = withTimeoutOrNull(9_000L) {
-                        stremioClient.resolveStreams(
+                    val result = withTimeoutOrNull(22_000L) {
+                        stremioClient.resolveStreamsWithStatus(
                             addon, effectiveImdb, mediaItem.tmdbId, mediaItem.mediaType,
                             seasonNum, episodeNum, preferHindi, origLang,
                             mediaItem.title, mediaItem.originalTitle, mediaItem.releaseYear
                         )
-                    }.orEmpty()
-                    verifyAndEmit(addon.name, SourceEngine.STREMIO, found)
+                    }
+                    verifyAndEmit(
+                        sourceLabel = addon.name,
+                        engine = SourceEngine.STREMIO,
+                        rawStreams = result?.streams.orEmpty(),
+                        diagnosticNote = result?.diagnosticNote ?: "Timed out after 22s"
+                    )
                 }
             }
-            stremioJobs.joinAll()
+        } else {
+            emptyList()
         }
+
+        iptvJobs.joinAll()
+        stremioJobs.joinAll()
 
         val finalIptv = iptvFoundCounter.get()
         val finalStremio = stremioFoundCounter.get()
@@ -357,17 +415,22 @@ class StreamResolver(
             val reqBuilder = Request.Builder()
                 .url(stream.url)
                 .header("Range", "bytes=0-1024")
-                .header("User-Agent", stream.headers["User-Agent"] ?: "NetflixProTvPlayer/1.0")
+                .header(
+                    "User-Agent",
+                    stream.headers["User-Agent"]
+                        ?: "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                )
                 .get()
             stream.headers.forEach { (k, v) -> if (!k.equals("User-Agent", true)) reqBuilder.header(k, v) }
             probeClient.newCall(reqBuilder.build()).execute().use { resp ->
                 val code = resp.code
                 val contentType = resp.header("Content-Type").orEmpty().lowercase()
                 val isHtmlOrJson = (contentType.contains("text/html") || contentType.contains("application/json")) &&
-                    !stream.url.contains(".m3u8", true)
+                    !stream.url.contains(".m3u8", true) &&
+                    !stream.url.contains(".mpd", true)
                 when {
                     isHtmlOrJson -> ProbeOutcome.REJECTED
-                    code in setOf(401, 403, 404, 410, 451) -> ProbeOutcome.REJECTED
+                    code == 404 || code == 410 -> ProbeOutcome.REJECTED
                     code in 200..299 || code == 206 -> ProbeOutcome.PLAYABLE
                     else -> ProbeOutcome.UNKNOWN
                 }

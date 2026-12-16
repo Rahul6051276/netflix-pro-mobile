@@ -6,36 +6,61 @@ import com.example.data.model.ResolvedStream
 import com.example.data.model.SourceEngine
 import com.example.data.model.StremioAddonConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+data class StremioResolveResult(
+    val streams: List<ResolvedStream>,
+    val diagnosticNote: String
+)
 
 /**
  * Stremio Addon protocol client supporting manifest parsing, IMDb/TMDB stream resolution,
- * strict filtering of non-stream donate/info/externalUrl items and mismatched titles/episodes,
+ * HTTP/1.1 + Cloudflare resilience, smart filtering of non-stream donate/info/externalUrl items,
  * proxy header extraction, and catalog fallback browsing.
  */
 class StremioClient(
-    private val httpClient: OkHttpClient = NetworkClients.withTimeouts(connectSeconds = 8, readSeconds = 10)
+    private val httpClient: OkHttpClient = defaultStremioHttpClient()
 ) {
-    private val blockedKeywords = listOf(
+    private val hardBlockKeywords = listOf(
+        "debrid expired", "account expired", "invalid api", "api key", "unauthorized",
+        "premium required", "setup addon", "install addon", "rate limit", "too many requests",
+        "no streams", "buy premium", "upgrade to", "donate at", "support the project",
+        "support us", "configuration required", "not configured"
+    )
+
+    private val softBlockKeywords = listOf(
         "donate", "donation", "patreon", "ko-fi", "kofi", "buymeacoffee", "buy me a coffee",
-        "paypal", "support us", "support the", "telegram", "discord", "subscribe",
-        "subscription", "premium required", "invalid api", "api key", "unauthorized",
-        "debrid expired", "account expired", "configure", "configuration", "setup addon",
-        "install addon", "rate limit", "too many requests", "maintenance", "announcement",
-        "sponsor", "advertisement", "promo", "trailer", "teaser", "sample video",
-        "no streams", "not found", "error:", "warning:", "notice:", "buy premium",
-        "upgrade to", "click here", "visit our"
+        "paypal", "telegram", "discord", "subscribe", "subscription", "configure",
+        "maintenance", "announcement", "sponsor", "advertisement", "promo",
+        "trailer", "teaser", "sample video", "not found", "error:", "warning:",
+        "notice:", "click here", "visit our"
+    )
+
+    private val videoMetadataHintRegex = Regex(
+        "(?:\\b(?:2160p|4k|uhd|1080p|fhd|720p|480p|360p|hevc|h\\.?26[45]|x26[45]|web[-.\\s]?dl|webdl|webrip|bluray|bdrip|hdrip)\\b|" +
+            "\\b\\d+(?:\\.\\d+)?\\s*(?:gb|mb|gib|mib)\\b|" +
+            "\\.(?:mkv|mp4|m3u8|mpd|avi|mov|ts)\\b)",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val genericFilenameRegex = Regex(
+        "^(?:video|stream|movie|film|episode|index|master|playlist|play|direct|proxy|server|hls|dash|media|file|default|1080p|720p|480p|4k|hindi|dubbed|dual|multi)(?:[_\\-.\\s]*\\d*)?\\.(?:mkv|mp4|m3u8|mpd|avi|mov|ts|webm)$",
+        RegexOption.IGNORE_CASE
     )
 
     private val blockedUrlPatterns = listOf(
         "patreon.com", "ko-fi.com", "buymeacoffee.com", "paypal.com", "paypal.me",
         "t.me/", "telegram.me", "discord.gg", "discord.com", "youtube.com", "youtu.be",
         "imdb.com", "themoviedb.org", "github.com", "reddit.com", "twitter.com", "x.com",
-        "facebook.com", "instagram.com", "stremio.com", "/donate", "/configure",
+        "facebook.com", "instagram.com", "stremio.com", "/donate",
         "/manifest.json", ".html", ".htm"
     )
 
@@ -57,31 +82,87 @@ class StremioClient(
         targetTitle: String = "",
         targetOriginalTitle: String = targetTitle,
         targetYear: String = ""
-    ): List<ResolvedStream> = withContext(Dispatchers.IO) {
+    ): List<ResolvedStream> = resolveStreamsWithStatus(
+        addon = addon,
+        imdbId = imdbId,
+        tmdbId = tmdbId,
+        mediaType = mediaType,
+        seasonNumber = seasonNumber,
+        episodeNumber = episodeNumber,
+        preferHindi = preferHindi,
+        originalLanguage = originalLanguage,
+        targetTitle = targetTitle,
+        targetOriginalTitle = targetOriginalTitle,
+        targetYear = targetYear
+    ).streams
+
+    suspend fun resolveStreamsWithStatus(
+        addon: StremioAddonConfig,
+        imdbId: String?,
+        tmdbId: Int? = null,
+        mediaType: MediaType,
+        seasonNumber: Int? = null,
+        episodeNumber: Int? = null,
+        preferHindi: Boolean = true,
+        originalLanguage: String = "",
+        targetTitle: String = "",
+        targetOriginalTitle: String = targetTitle,
+        targetYear: String = ""
+    ): StremioResolveResult = withContext(Dispatchers.IO) {
         val lookupIds = buildList {
-            imdbId?.trim()?.takeIf { it.startsWith("tt") }?.let { add(it) }
+            imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }?.lowercase()?.let { add(it) }
             tmdbId?.takeIf { it > 0 }?.let { add("tmdb:$it") }
         }
-        if (lookupIds.isEmpty()) return@withContext emptyList()
+        if (lookupIds.isEmpty()) {
+            return@withContext StremioResolveResult(emptyList(), "Skipped: missing IMDb/TMDB ID")
+        }
 
-        val baseUrl = normalizeAddonBaseUrl(addon.manifestUrl)
+        val baseAndQuery = extractBaseAndQuery(addon.manifestUrl)
+        if (baseAndQuery.first.isBlank()) {
+            return@withContext StremioResolveResult(emptyList(), "Invalid Stremio manifest URL")
+        }
+
+        var torrentOnlyCount = 0
+        var externalOnlyCount = 0
+        var lastRawCount = 0
+        var lastHttpError: String? = null
+
         for (contentId in lookupIds) {
-            val endpoint = if (mediaType == MediaType.SERIES && seasonNumber != null && episodeNumber != null) {
-                "$baseUrl/stream/series/$contentId:$seasonNumber:$episodeNumber.json"
+            val streamPath = if (mediaType == MediaType.SERIES && seasonNumber != null && episodeNumber != null) {
+                "/stream/series/$contentId:$seasonNumber:$episodeNumber.json"
             } else {
-                "$baseUrl/stream/movie/$contentId.json"
+                "/stream/movie/$contentId.json"
+            }
+            val endpoint = resolveEndpointUrl(baseAndQuery, streamPath)
+
+            val response = executeGetDetailed(endpoint)
+            val body = response.body
+            if (body == null) {
+                lastHttpError = response.errorNote ?: lastHttpError
+                continue
             }
 
-            val body = executeGet(endpoint) ?: continue
+            var rawArrCount = 0
             val parsed = runCatching {
                 val streamsArr = JSONObject(body).optJSONArray("streams") ?: return@runCatching emptyList()
+                rawArrCount = streamsArr.length()
                 buildList {
                     for (i in 0 until streamsArr.length()) {
                         val obj = streamsArr.optJSONObject(i) ?: continue
 
-                        // ONLY accept direct playable `url`; never treat browser `externalUrl` (donate/store pages) as a stream
-                        val streamUrl = obj.optString("url").trim()
-                        if (!streamUrl.startsWith("http://") && !streamUrl.startsWith("https://")) continue
+                        val rawUrl = obj.optString("url").trim()
+                        if (rawUrl.isBlank()) {
+                            if (obj.optString("infoHash").isNotBlank()) torrentOnlyCount++
+                            else if (obj.optString("externalUrl").isNotBlank()) externalOnlyCount++
+                            continue
+                        }
+
+                        val streamUrl = resolveMediaUrl(rawUrl, baseAndQuery.first)
+                        if (!streamUrl.startsWith("http://", ignoreCase = true) &&
+                            !streamUrl.startsWith("https://", ignoreCase = true)
+                        ) {
+                            continue
+                        }
 
                         val namePart = obj.optString("name", "").trim()
                         val titlePart = obj.optString("title", "")
@@ -90,12 +171,12 @@ class StremioClient(
                         val behaviorHints = obj.optJSONObject("behaviorHints")
                         val fileName = behaviorHints?.optString("filename", "").orEmpty().trim()
 
-                        // 1. Reject donate / info / promo / error / non-video entries
+                        // 1. Reject donate / info / promo / error / non-video entries without breaking real streams
                         if (isDonateOrNonStreamItem(namePart, titlePart, fileName, streamUrl)) continue
 
                         // 2. Reject mismatched season/episode entries for series
                         if (mediaType == MediaType.SERIES && seasonNumber != null && episodeNumber != null) {
-                            val epProbe = "$titlePart $fileName"
+                            val epProbe = "$namePart $titlePart $fileName"
                             val seMatch = seasonEpisodeRegex.find(epProbe)
                             if (seMatch != null) {
                                 val parsedS = seMatch.groupValues[1].toIntOrNull()
@@ -108,13 +189,10 @@ class StremioClient(
                             }
                         }
 
-                        // 3. Reject unrelated / mismatched movie or series titles
-                        if (targetTitle.isNotBlank()) {
-                            val releaseLabel = fileName.ifBlank {
-                                titlePart.lineSequence().firstOrNull()?.trim().orEmpty()
-                            }
+                        // 3. Only check title mismatch when the addon supplies an explicit non-generic release filename
+                        if (targetTitle.isNotBlank() && fileName.isNotBlank() && !genericFilenameRegex.matches(fileName)) {
                             if (StreamMatcher.isLikelyTitleMismatch(
-                                    candidateReleaseLabel = releaseLabel,
+                                    candidateReleaseLabel = fileName,
                                     targetTitle = targetTitle,
                                     targetOriginalTitle = targetOriginalTitle,
                                     targetYear = targetYear
@@ -144,8 +222,13 @@ class StremioClient(
                         val subtitles = mutableListOf<String>()
                         val subArr = obj.optJSONArray("subtitles") ?: JSONArray()
                         for (s in 0 until subArr.length()) {
-                            val subUrl = subArr.optJSONObject(s)?.optString("url").orEmpty()
-                            if (subUrl.startsWith("http")) subtitles.add(subUrl)
+                            val rawSub = subArr.optJSONObject(s)?.optString("url").orEmpty().trim()
+                            val subUrl = resolveMediaUrl(rawSub, baseAndQuery.first)
+                            if (subUrl.startsWith("http://", ignoreCase = true) ||
+                                subUrl.startsWith("https://", ignoreCase = true)
+                            ) {
+                                subtitles.add(subUrl)
+                            }
                         }
 
                         add(
@@ -167,9 +250,21 @@ class StremioClient(
                 }
             }.getOrDefault(emptyList())
 
-            if (parsed.isNotEmpty()) return@withContext parsed
+            lastRawCount = rawArrCount
+            if (parsed.isNotEmpty()) {
+                return@withContext StremioResolveResult(parsed, "${parsed.size} link(s) found")
+            }
         }
-        emptyList()
+
+        val note = when {
+            torrentOnlyCount > 0 ->
+                "Returned $torrentOnlyCount P2P torrent link(s) (needs Debrid/HTTP addon)"
+            externalOnlyCount > 0 && lastRawCount == externalOnlyCount ->
+                "Returned $externalOnlyCount browser-only link(s) (no playable video)"
+            lastHttpError != null -> lastHttpError
+            else -> "0 playable streams returned by addon"
+        }
+        StremioResolveResult(emptyList(), note)
     }
 
     private fun isDonateOrNonStreamItem(
@@ -182,9 +277,21 @@ class StremioClient(
         val urlLower = url.lowercase()
         val urlPathOnly = urlLower.substringBefore("?").substringBefore("#")
 
-        if (blockedKeywords.any { textBlob.contains(it) }) return true
         if (blockedUrlPatterns.any { urlLower.contains(it) }) return true
+        if (urlPathOnly.endsWith("/configure") || urlPathOnly.endsWith("/configure/")) return true
         if (nonVideoExtensions.any { urlPathOnly.endsWith(it) }) return true
+
+        if (hardBlockKeywords.any { textBlob.contains(it) }) return true
+
+        val nameLower = name.lowercase()
+        val hasVideoMeta = videoMetadataHintRegex.containsMatchIn(textBlob) ||
+            fileName.isNotBlank() ||
+            videoMetadataHintRegex.containsMatchIn(urlPathOnly)
+
+        if (!hasVideoMeta && softBlockKeywords.any { textBlob.contains(it) }) return true
+        if (softBlockKeywords.any { nameLower.contains(it) } && !videoMetadataHintRegex.containsMatchIn(nameLower)) {
+            return true
+        }
         return false
     }
 
@@ -192,8 +299,10 @@ class StremioClient(
         addon: StremioAddonConfig,
         limit: Int = 20
     ): List<MediaItem> = withContext(Dispatchers.IO) {
-        val baseUrl = normalizeAddonBaseUrl(addon.manifestUrl)
-        val manifestBody = executeGet("$baseUrl/manifest.json") ?: return@withContext emptyList()
+        val baseAndQuery = extractBaseAndQuery(addon.manifestUrl)
+        if (baseAndQuery.first.isBlank()) return@withContext emptyList()
+        val manifestBody = executeGetDetailed(resolveEndpointUrl(baseAndQuery, "/manifest.json")).body
+            ?: return@withContext emptyList()
         val catalogs = runCatching {
             JSONObject(manifestBody).optJSONArray("catalogs")
         }.getOrNull() ?: return@withContext emptyList()
@@ -204,7 +313,8 @@ class StremioClient(
             val type = cat.optString("type", "movie")
             val id = cat.optString("id")
             if (id.isBlank()) continue
-            val catBody = executeGet("$baseUrl/catalog/$type/$id.json") ?: continue
+            val catBody = executeGetDetailed(resolveEndpointUrl(baseAndQuery, "/catalog/$type/$id.json")).body
+                ?: continue
             val metas = runCatching { JSONObject(catBody).optJSONArray("metas") }.getOrNull() ?: continue
             for (m in 0 until minOf(metas.length(), limit)) {
                 val meta = metas.optJSONObject(m) ?: continue
@@ -216,7 +326,7 @@ class StremioClient(
                 items.add(
                     MediaItem(
                         id = "stremio_${type}_$metaId",
-                        imdbId = metaId.takeIf { it.startsWith("tt") },
+                        imdbId = metaId.takeIf { it.startsWith("tt", ignoreCase = true) },
                         title = name,
                         overview = meta.optString("description", ""),
                         posterUrl = poster,
@@ -232,25 +342,113 @@ class StremioClient(
         items
     }
 
-    private fun normalizeAddonBaseUrl(manifestUrl: String): String {
-        val trimmed = manifestUrl.trim().trimEnd('/')
-        return if (trimmed.endsWith("/manifest.json", ignoreCase = true)) {
-            trimmed.removeSuffix("/manifest.json").removeSuffix("/MANIFEST.JSON")
-        } else {
-            trimmed
+    private data class HttpFetchOutcome(
+        val body: String? = null,
+        val errorNote: String? = null
+    )
+
+    private suspend fun executeGetDetailed(url: String): HttpFetchOutcome {
+        val userAgents = listOf(STREMIO_USER_AGENT, BROWSER_USER_AGENT)
+        var lastErr = "Connection/timeout error"
+        for ((attempt, ua) in userAgents.withIndex()) {
+            if (attempt > 0) delay(350L)
+            val result = runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/json, text/plain, */*")
+                    .header("User-Agent", ua)
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    val code = resp.code
+                    if (resp.isSuccessful) {
+                        val body = resp.body?.string().orEmpty()
+                        return@runCatching HttpFetchOutcome(body = body) to false
+                    }
+                    val retryable = code == 403 || code == 429 || code in 500..599
+                    HttpFetchOutcome(errorNote = "Addon returned HTTP $code") to retryable
+                }
+            }.getOrElse { err ->
+                val isTimeout = err is java.net.SocketTimeoutException
+                val note = if (isTimeout) "Addon timed out" else "Network error: ${err.javaClass.simpleName}"
+                HttpFetchOutcome(errorNote = note) to true
+            }
+            val (outcome, shouldRetry) = result
+            if (outcome.body != null) return outcome
+            if (outcome.errorNote != null) lastErr = outcome.errorNote
+            if (!shouldRetry) break
         }
+        return HttpFetchOutcome(errorNote = lastErr)
     }
 
-    private fun executeGet(url: String): String? = runCatching {
-        val req = Request.Builder()
-            .url(url)
-            .header("Accept", "application/json")
-            .header("User-Agent", "NetflixProMobile/1.0")
+    companion object {
+        private const val STREMIO_USER_AGENT = "Stremio/4.4.168 (Linux; Android)"
+        const val BROWSER_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+        fun defaultStremioHttpClient(): OkHttpClient = NetworkClients.sharedHttpClient.newBuilder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(18, TimeUnit.SECONDS)
             .build()
-        httpClient.newCall(req).execute().use { resp ->
-            if (resp.isSuccessful) resp.body?.string() else null
+
+        fun normalizeManifestUrl(raw: String): String {
+            val cleaned = raw.replace("\r", "").replace("\n", "").trim()
+            if (cleaned.isBlank()) return ""
+            val withScheme = when {
+                cleaned.startsWith("stremio://", ignoreCase = true) ->
+                    "https://" + cleaned.substringAfter("://")
+                cleaned.startsWith("http://", ignoreCase = true) ||
+                    cleaned.startsWith("https://", ignoreCase = true) -> cleaned
+                else -> "https://$cleaned"
+            }
+            return withScheme.trimEnd('/')
         }
-    }.getOrNull()
+
+        fun extractBaseAndQuery(manifestUrl: String): Pair<String, String> {
+            val normalized = normalizeManifestUrl(manifestUrl)
+            if (normalized.isBlank()) return "" to ""
+            val queryIdx = normalized.indexOf('?')
+            val pathPart = (if (queryIdx >= 0) normalized.substring(0, queryIdx) else normalized)
+                .substringBefore('#')
+                .trimEnd('/')
+            val queryPart = if (queryIdx >= 0) normalized.substring(queryIdx + 1).substringBefore('#') else ""
+            val base = when {
+                pathPart.endsWith("/manifest.json", ignoreCase = true) ->
+                    pathPart.dropLast("/manifest.json".length)
+                pathPart.endsWith("/configure", ignoreCase = true) ->
+                    pathPart.dropLast("/configure".length)
+                else -> pathPart
+            }.trimEnd('/')
+            return base to queryPart
+        }
+
+        fun resolveEndpointUrl(baseAndQuery: Pair<String, String>, path: String): String {
+            val (base, query) = baseAndQuery
+            val suffix = if (query.isNotBlank()) "?$query" else ""
+            return "$base$path$suffix"
+        }
+
+        fun resolveMediaUrl(rawStreamUrl: String, addonBaseUrl: String): String {
+            val trimmed = rawStreamUrl.trim()
+            if (trimmed.isBlank()) return ""
+            if (trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true)
+            ) {
+                return trimmed
+            }
+            if (trimmed.startsWith("//")) {
+                return "https:$trimmed"
+            }
+            if (trimmed.startsWith("/")) {
+                val parsed = addonBaseUrl.toHttpUrlOrNull() ?: return trimmed
+                val portPart = if ((parsed.scheme == "http" && parsed.port == 80) ||
+                    (parsed.scheme == "https" && parsed.port == 443)
+                ) "" else ":${parsed.port}"
+                return "${parsed.scheme}://${parsed.host}$portPart$trimmed"
+            }
+            return trimmed
+        }
+    }
 }
 
 /**

@@ -262,7 +262,12 @@ class GistSourceClient(
             "transportUrl", "transport_url", "endpoint"
         )
         val genericUrl = firstNonBlank(obj, "url", "link", "href")
-        val candidateStremioUrl = stremioExplicitUrl.ifBlank { genericUrl }
+        val stremioHostUrl = if (combinedHint.contains("stremio") || combinedHint.contains("addon")) {
+            firstNonBlank(obj, "host", "server", "server_url", "serverUrl", "base_url", "baseUrl")
+        } else {
+            ""
+        }
+        val candidateStremioUrl = stremioExplicitUrl.ifBlank { genericUrl }.ifBlank { stremioHostUrl }
 
         val looksLikeStremio = stremioExplicitUrl.isNotBlank() ||
             combinedHint.contains("stremio") ||
@@ -271,7 +276,7 @@ class GistSourceClient(
             candidateStremioUrl.startsWith("stremio://", ignoreCase = true)
 
         if (looksLikeStremio && candidateStremioUrl.isNotBlank()) {
-            val normalizedStremio = normalizeStremioUrl(candidateStremioUrl)
+            val normalizedStremio = normalizeStremioUrl(candidateStremioUrl, allowBareDomain = true)
             if (normalizedStremio != null) {
                 stremioOut.add(
                     StremioAddonConfig(
@@ -395,13 +400,15 @@ class GistSourceClient(
         }
     }
 
-    private fun normalizeStremioUrl(raw: String): String? {
+    private fun normalizeStremioUrl(raw: String, allowBareDomain: Boolean = false): String? {
         val trimmed = raw.trim()
         val httpUrl = when {
             trimmed.startsWith("stremio://", ignoreCase = true) ->
                 "https://" + trimmed.substringAfter("://")
             trimmed.startsWith("http://", ignoreCase = true) ||
                 trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            allowBareDomain && trimmed.contains('.') && !trimmed.contains(' ') ->
+                "https://$trimmed"
             else -> return null
         }
         return httpUrl.trimEnd('/')

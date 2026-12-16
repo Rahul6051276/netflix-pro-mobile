@@ -27,6 +27,7 @@ import com.netflixpro.tv.data.model.StremioAddonConfig
 import com.netflixpro.tv.data.model.XtreamAccountConfig
 import com.netflixpro.tv.data.remote.GistSourceClient
 import com.netflixpro.tv.data.remote.StalkerClient
+import com.netflixpro.tv.data.remote.StreamMatcher
 import com.netflixpro.tv.data.remote.StremioClient
 import com.netflixpro.tv.data.remote.TmdbClient
 import com.netflixpro.tv.data.remote.TmdbConfig
@@ -315,6 +316,39 @@ class NetflixProTvRepository(
         var effectiveItem = mediaItem
         var resolvedImdb = imdbId?.takeIf { it.startsWith("tt") } ?: mediaItem.imdbId?.takeIf { it.startsWith("tt") }
 
+        if (resolvedImdb == null && effectiveItem.tmdbId == null && TmdbConfig.isConfigured && effectiveItem.title.isNotBlank()) {
+            val matchedTmdb = withTimeoutOrNull(2_500L) {
+                runCatching {
+                    val candidates = tmdbClient.searchMulti(effectiveItem.title, filterSoaps = false)
+                    candidates
+                        .filter { it.mediaType == effectiveItem.mediaType && it.tmdbId != null }
+                        .map { cand ->
+                            cand to StreamMatcher.scoreCandidate(
+                                candidateRawName = cand.title,
+                                candidateYear = cand.releaseYear,
+                                targetTitle = effectiveItem.title,
+                                targetOriginalTitle = effectiveItem.originalTitle,
+                                targetYear = effectiveItem.releaseYear,
+                                isSeries = effectiveItem.mediaType == MediaType.SERIES
+                            )
+                        }
+                        .filter { it.second >= 85 }
+                        .maxByOrNull { it.second }
+                        ?.first
+                }.getOrNull()
+            }
+            if (matchedTmdb != null) {
+                effectiveItem = effectiveItem.copy(
+                    tmdbId = matchedTmdb.tmdbId,
+                    imdbId = matchedTmdb.imdbId ?: effectiveItem.imdbId,
+                    originalTitle = effectiveItem.originalTitle.ifBlank { matchedTmdb.originalTitle },
+                    originalLanguage = effectiveItem.originalLanguage.ifBlank { matchedTmdb.originalLanguage },
+                    releaseYear = effectiveItem.releaseYear.ifBlank { matchedTmdb.releaseYear }
+                )
+                resolvedImdb = resolvedImdb ?: effectiveItem.imdbId?.takeIf { it.startsWith("tt") }
+            }
+        }
+
         val needsTmdbMetadata = (resolvedImdb == null || effectiveItem.originalLanguage.isBlank()) &&
             effectiveItem.tmdbId != null && TmdbConfig.isConfigured
         if (needsTmdbMetadata) {
@@ -416,6 +450,9 @@ class NetflixProTvRepository(
                 deviceId = entity.deviceId.trim(),
                 deviceId2 = entity.deviceId2.trim(),
                 serialNumber = entity.serialNumber.trim()
+            )
+            SourceEngine.STREMIO -> entity.copy(
+                url = StremioClient.normalizeManifestUrl(entity.url).ifBlank { entity.url.trim() }
             )
             else -> entity
         }
